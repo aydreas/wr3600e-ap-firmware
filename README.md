@@ -86,8 +86,8 @@ takes it back to the stock firmware.
 ### Run the installer
 
 ```sh
-git clone https://github.com/aydreas/cudy-firmware.git
-cd cudy-firmware
+git clone https://github.com/aydreas/wr3600e-ap-firmware.git
+cd wr3600e-ap-firmware
 sudo ./env-setup.sh     # once, installs the build tools
 ./install.sh
 ```
