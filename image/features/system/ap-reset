@@ -1,0 +1,72 @@
+#!/bin/sh
+# The reset on a boot without the flash overlay (the boot escape, or an
+# overlay that could not be used). The vendor reset cannot clear rootfs_data
+# while it is unmounted, so this does its steps here: it empties the
+# rootfs_data volume, removes the NVRAM working copies from /data as the
+# vendor reset does (the vendor NVRAM code rebuilds them at the next boot)
+# and restarts. Nothing else on /data is touched.
+#
+#   ap-reset             reset and restart
+#   ap-reset --dry-run   print what a reset would do
+#
+# AP_RESET_UBI, AP_RESET_MOUNTS, AP_RESET_DEV and AP_RESET_DATA move the
+# paths for the host check; the commands come from PATH.
+
+set -u
+
+UBI=${AP_RESET_UBI:-/sys/class/ubi}
+MOUNTS=${AP_RESET_MOUNTS:-/proc/mounts}
+DEV=${AP_RESET_DEV:-/dev}
+DATA=${AP_RESET_DATA:-/data}
+DRY=0
+
+case "${1:-}" in
+	--dry-run) DRY=1 ;;
+	'') ;;
+	*) echo "usage: ap-reset [--dry-run]" >&2; exit 2 ;;
+esac
+
+say() {
+	echo "$*"
+	[ "$DRY" = 1 ] || logger -t ap-reset "$*" 2>/dev/null
+	return 0
+}
+
+# The rootfs_data volume id: exactly one dynamic volume of that name, not a
+# boot or slot volume.
+volume_id() {
+	local d id= n=0
+	for d in "$UBI"/ubi0_*; do
+		[ -f "$d/name" ] || continue
+		[ "$(cat "$d/name" 2>/dev/null)" = rootfs_data ] || continue
+		id=${d##*_}
+		n=$((n + 1))
+	done
+	[ "$n" = 1 ] || return 1
+	case "$id" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$id" -gt 8 ] || return 1
+	[ "$(cat "$UBI/ubi0_$id/type" 2>/dev/null)" = dynamic ] || return 1
+	echo "$id"
+}
+
+id=$(volume_id) || { say "refused: no single rootfs_data volume"; exit 1; }
+
+if awk '$2 == "/overlay" && $3 == "ubifs" { f = 1 } END { exit !f }' "$MOUNTS"; then
+	say "refused: the flash overlay is mounted; the vendor reset applies"
+	exit 1
+fi
+if awk -v id="$id" '$1 == "/dev/ubi0_" id || $1 == "ubi0_" id ||
+	$1 == "ubi0:rootfs_data" || $1 == "ubi:rootfs_data" { f = 1 }
+	END { exit !f }' "$MOUNTS"; then
+	say "refused: rootfs_data is mounted"
+	exit 1
+fi
+if [ "$DRY" = 1 ]; then
+	say "would empty rootfs_data (volume $id), remove the NVRAM copies in $DATA and restart"
+	exit 0
+fi
+ubiupdatevol "$DEV/ubi0_$id" -t || { say "refused: emptying volume $id failed"; exit 1; }
+rm -f "$DATA/.user_nvram.setting" "$DATA"/psi* "$DATA/.kernel_nvram.setting"
+say "rootfs_data (volume $id) emptied, NVRAM copies removed; restarting"
+sync
+reboot

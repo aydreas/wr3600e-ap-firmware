@@ -1,0 +1,24 @@
+#!/bin/sh
+# Runs from the vendor /etc/wireless/hotplug.sh on every client join. The
+# vendor driver brings a radio's first BSS back on the air when the first
+# WPA3 client joins another SSID of that radio, even with that BSS disabled
+# (hostapd start_disabled). Every disabled SSID that is up is taken down
+# again, as the vendor stop does; the mesh and MLO slots stay the vendor's.
+
+[ "$(cat "${AP_BSS_INIT:-/tmp/wlssk_init_done}" 2>/dev/null)" = 1 ] || exit 0
+pgrep -f '^(/bin/sh )?/sbin/wifi( |$)' >/dev/null && exit 0
+
+for s in $(uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'); do
+	[ "$(uci -q get "wireless.$s.mode")" = ap ] || continue
+	[ "$(uci -q get "wireless.$s.disabled")" = 1 ] || continue
+	[ -z "$(uci -q get "wireless.$s.mld")" ] || continue
+	i=$(uci -q get "wireless.$s.ifname")
+	case "$i" in
+		wl[01].3) continue ;;
+		wl[01].[1-7]) ;;
+		*) continue ;;
+	esac
+	[ "$(wl -i "$i" bss 2>/dev/null)" = up ] || continue
+	wl -i "$i" bss down && logger -t wireless "$s is disabled: its BSS $i is off the air again"
+done
+exit 0

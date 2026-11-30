@@ -1,0 +1,12 @@
+#!/bin/sh
+
+# The Wi-Fi Schedule never unloads the Wi-Fi driver: the vendor script
+# would rmmod it when switching off with unload_modules=1. The page does
+# not offer the option; a kept or restored config could still carry it.
+if [ -n "$(uci -q get 'wifi_schedule.@global[0]')" ] &&
+	[ "$(uci -q get 'wifi_schedule.@global[0].unload_modules')" != 0 ]; then
+	uci set 'wifi_schedule.@global[0].unload_modules=0'
+	uci commit wifi_schedule
+fi
+
+exit 0

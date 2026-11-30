@@ -1,0 +1,213 @@
+#!/bin/sh
+# Live apply of the committed wired-network config: a netifd reload, the
+# Wi-Fi BSSes put back on their bridges, and a short link drop on every
+# moved port except the uplink so its client renews DHCP. It serves the
+# Port VLAN and the LAN page and never restarts the network or Wi-Fi. One
+# worker runs at a time (RUN/lock); a save while it runs is applied after it
+# (RUN/rerun).
+#
+#   ap-net-apply --start      detach a worker for the committed config
+#   ap-net-apply --worker     the worker
+#   ap-net-apply --dry-run    print the plan without changing anything
+
+set -u
+
+PREFIX=${AP_NET_APPLY_PREFIX:-}
+RUN=${AP_NET_APPLY_RUN:-/var/run/ap-net-apply}
+SYS=$PREFIX/sys/class/net
+LOG=${AP_NET_APPLY_LOG:-/tmp/ap-net-apply.log}
+SELF=${AP_NET_APPLY_SELF:-/usr/sbin/ap-net-apply}
+PORTS="eth0 eth1 eth2 eth3"
+DRY=0
+. "${AP_NET_LIB:-/lib/functions/ap-net.sh}"
+
+log() {
+	if [ "$DRY" = 1 ]; then
+		echo "$*"
+		return 0
+	fi
+	echo "$(date '+%F %T') $*" >>"$LOG"
+	ap_log ap-net-apply "$*"
+}
+
+locked() {
+	ap_pid_file "$RUN/lock/pid" && ap_pid_alive "$AP_PID" ap-net-apply
+}
+
+masters() {
+	for p in $PORTS; do
+		m=$(readlink "$SYS/$p/master" 2>/dev/null)
+		echo "$p:${m##*/}"
+	done
+}
+
+# Bridge of each wired port as the committed network config defines it.
+planned() {
+	uci -q show network 2>/dev/null | awk -F= '
+		/^network\.[^.]*\.type=/ { split($1, a, "."); t[a[2]] = $2 }
+		/^network\.[^.]*\.ifname=/ { split($1, a, "."); v = $2
+			gsub("\047", "", v); ifn[a[2]] = v }
+		END { for (s in ifn) if (t[s] ~ /bridge/) {
+			n = split(ifn[s], w, " ")
+			for (i = 1; i <= n; i++) print w[i] ":br-" s } }'
+}
+
+# The physical port behind the gateway, from the forwarding table of the
+# bridge that carries the default route (br-lan, or a management VLAN
+# bridge, whose eth3.200 member maps to eth3). A ping first refreshes the
+# gateway's neighbour and bridge entries.
+uplink_port() {
+	set -- $(ap_default_route)
+	gw=${1:-}
+	br=${2:-}
+	[ -n "$gw" ] || return 0
+	ping -c 1 -W 1 "$gw" >/dev/null 2>&1
+	[ -d "$SYS/$br/brif" ] || br=br-lan
+	mac=$(ip neigh show "$gw" 2>/dev/null | awk '{ print $5; exit }')
+	[ -n "$mac" ] || return 0
+	no=$(brctl showmacs "$br" 2>/dev/null |
+		awk -v m="$mac" 'tolower($2) == tolower(m) { print $1; exit }')
+	[ -n "$no" ] || return 0
+	for i in $(ls "$SYS/$br/brif" 2>/dev/null); do
+		pn=$(cat "$SYS/$br/brif/$i/port_no" 2>/dev/null)
+		[ -n "$pn" ] && [ $((pn)) = "$no" ] && echo "${i%%.*}" && return 0
+	done
+}
+
+vendor_wifi_running() {
+	ps w 2>/dev/null | grep -Eq '[/]sbin/wifi( |$)'
+}
+
+bss_repair() {
+	for sec in $(uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'); do
+		[ "$(uci -q get "wireless.$sec.disabled")" = 1 ] && continue
+		[ -n "$(uci -q get "wireless.$sec.mld")" ] && continue
+		ifn=$(uci -q get "wireless.$sec.ifname")
+		case "$ifn" in wl0.3|wl1.3) continue ;; wl[01].[1-7]) ;; *) continue ;; esac
+		[ -e "$SYS/$ifn" ] || continue
+		net=$(uci -q get "wireless.$sec.network")
+		[ -n "$net" ] || net=lan
+		m=$(readlink "$SYS/$ifn/master" 2>/dev/null)
+		m=${m##*/}
+		[ "$m" = "br-$net" ] && continue
+		log "repair: $ifn on '${m:-none}', joins br-$net"
+		ubus -t 10 wait_for "network.interface.$net" >/dev/null 2>&1
+		[ -n "$m" ] && ubus call "network.interface.${m#br-}" remove_device \
+			"{ \"name\": \"$ifn\" }" >/dev/null 2>&1
+		ubus call "network.interface.$net" add_device \
+			"{ \"name\": \"$ifn\" }" >/dev/null 2>&1
+	done
+}
+
+# A default route netifd reports but the kernel lacks is re-added as netifd
+# reports it.
+route_repair() {
+	for ifc in lan lan_dhcp mgmt; do
+		st=$(ifstatus "$ifc" 2>/dev/null) || continue
+		[ "$(echo "$st" | jsonfilter -e '@.up')" = true ] || continue
+		nh=$(echo "$st" | jsonfilter -e "@.route[@.target='0.0.0.0'].nexthop" | head -n 1)
+		dev=$(echo "$st" | jsonfilter -e '@.l3_device')
+		[ -n "$nh" ] && [ -n "$dev" ] || continue
+		ip -4 route show default via "$nh" dev "$dev" 2>/dev/null | grep -q . && continue
+		m=$(echo "$st" | jsonfilter -e '@.metric')
+		log "default route via $nh on $dev missing; re-adding it"
+		ip -4 route replace default via "$nh" dev "$dev" ${m:+metric "$m"} 2>/dev/null
+	done
+}
+
+apply_once() {
+	uplink=$(uplink_port)
+	pre=$(masters)
+	log "apply: uplink ${uplink:-unknown}"
+	ubus call network reload >/dev/null 2>&1
+	sleep 5
+	bss_repair
+	route_repair
+	for e in $(masters); do
+		echo "$pre" | grep -qx "$e" && continue
+		p=${e%%:*}
+		if [ -z "$uplink" ] || [ "$p" = "$uplink" ]; then
+			log "no link drop on $p (uplink ${uplink:-unknown})"
+			continue
+		fi
+		log "link drop on $p (now ${e#*:})"
+		ethctl "$p" phy-power down >/dev/null 2>&1
+		sleep 3
+		ethctl "$p" phy-power up >/dev/null 2>&1
+	done
+	# A late DHCP teardown can still drop a route netifd keeps.
+	sleep 5
+	route_repair
+	log "applied"
+}
+
+worker() {
+	mkdir -p "$RUN"
+	if ! mkdir "$RUN/lock" 2>/dev/null; then
+		# A lock without its pid yet is being taken.
+		[ -s "$RUN/lock/pid" ] || sleep 1
+		if locked; then
+			log "another apply holds the lock; queued"
+			: >"$RUN/rerun"
+			return 1
+		fi
+		rm -rf "$RUN/lock"
+		mkdir "$RUN/lock" || return 1
+	fi
+	echo $$ >"$RUN/lock/pid"
+	n=0
+	while vendor_wifi_running && [ "$n" -lt 150 ]; do
+		[ "$n" = 0 ] && log "waiting for the Wi-Fi restart to finish"
+		sleep 2
+		n=$((n + 2))
+	done
+	while :; do
+		rm -f "$RUN/rerun"
+		apply_once
+		[ -f "$RUN/rerun" ] || break
+	done
+	rm -rf "$RUN/lock"
+}
+
+# A save while a worker runs is queued for it.
+start() {
+	mkdir -p "$RUN" || return 1
+	if locked; then
+		: >"$RUN/rerun"
+		log "a change is being applied; this one follows"
+		return 0
+	fi
+	start-stop-daemon -S -b -x "$SELF" -- --worker
+}
+
+dry_run() {
+	DRY=1
+	uplink=$(uplink_port)
+	plan=$(planned)
+	echo "uplink: ${uplink:-unknown}"
+	for e in $(masters); do
+		p=${e%%:*}
+		want=$(echo "$plan" | sed -n "s/^$p://p" | sed -n 1p)
+		cur=${e#*:}
+		if [ "$cur" = "$want" ]; then
+			echo "port $p: ${cur:-none}"
+		elif [ -z "$uplink" ] || [ "$p" = "$uplink" ]; then
+			echo "port $p: ${cur:-none} -> ${want:-none} (no link drop)"
+		else
+			echo "port $p: ${cur:-none} -> ${want:-none} (link drop)"
+		fi
+	done
+}
+
+case "${1:-}" in
+	--start) start ;;
+	--worker)
+		# A save that arrived while the lock was being released.
+		while worker && [ -f "$RUN/rerun" ]; do :; done
+		;;
+	--dry-run) dry_run ;;
+	*)
+		echo "usage: ap-net-apply {--start|--worker|--dry-run}" >&2
+		exit 2
+		;;
+esac

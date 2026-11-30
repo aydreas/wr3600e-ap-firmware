@@ -1,0 +1,6 @@
+#!/bin/sh
+# A new lease drops the fallback address without waiting for the next poll.
+
+[ "$ACTION" = ifup ] || exit 0
+[ "$INTERFACE" = fallback ] && exit 0
+/usr/sbin/ap-fallback check

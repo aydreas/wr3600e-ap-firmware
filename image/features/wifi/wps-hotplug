@@ -1,0 +1,4 @@
+#!/bin/sh
+# WPS PBC/PIN is not available on this image.
+echo "$(date '+%F %X') wps hotplug ${ACTION:-none}" >> /var/run/wps.btn
+exit 0

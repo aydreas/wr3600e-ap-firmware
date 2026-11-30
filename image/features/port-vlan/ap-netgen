@@ -1,0 +1,452 @@
+#!/bin/sh
+# The wired-network generator of the pure AP image: the one writer of the
+# network config netifd runs and of each SSID's network.
+#
+# It reads /etc/config/lanports (each wired port's PVID, 1 being br-lan, and
+# its tagged VLANs), /etc/config/lansettings (DHCP or static, the optional
+# management VLAN) and wireless.<vap>.vlan (empty/0 for br-lan, 10-4094 for
+# a VLAN), and writes in one pass:
+# - network.lan.ifname, and a network.vlan<VID> bridge for every VLAN in use
+#   (a port, an SSID enabled or not, the management VLAN, an @vlan<VID>
+#   alias of another interface) with the uplink (eth3.<VID>, or eth3 itself
+#   when the WAN PVID is that VLAN), its access ports and its tagged
+#   ethN.<VID>; the other VLAN bridges are removed;
+# - the address: on the main LAN (network.lan static, or the @lan alias
+#   network.lan_dhcp) or, with a management VLAN, on network.mgmt
+#   (@vlan<VID>) while the main LAN is pure layer 2 (no IPv4, IPv6 off,
+#   strict reverse-path filter). In DHCP mode network.fallback is the
+#   192.168.10.254 alias that /usr/sbin/ap-fallback raises while there is no
+#   lease (auto 0);
+# - wireless.<vap>.network: lan or vlan<VID>.
+# Every input is checked first; one invalid value changes nothing. Only the
+# options that differ are written, and a config is committed only when it
+# changed. Nothing here restarts the network or Wi-Fi. The switches stay in
+# the all-softswitch path; no hardware VLAN setters are used.
+#
+#   ap-netgen [-c DIR] check      check the inputs, write nothing
+#   ap-netgen [-c DIR] generate   write the config (boot, Wi-Fi apply)
+#   ap-netgen [-c DIR] apply      write it and start /usr/sbin/ap-net-apply
+
+set -u
+set -f
+
+LIVE_DIR=/etc/config
+CFG_DIR=$LIVE_DIR
+if [ "${1:-}" = -c ] && [ -n "${2:-}" ]; then
+	CFG_DIR=$2
+	shift 2
+fi
+NET_APPLY=${AP_NETGEN_NET_APPLY:-/usr/sbin/ap-net-apply}
+. "${AP_NET_LIB:-/lib/functions/ap-net.sh}"
+
+uci() {
+	command uci -q -c "$CFG_DIR" "$@" 2>/dev/null
+}
+
+uget() {
+	uci get "$1"
+}
+
+sections() {  # config type
+	uci show "$1" | sed -n "s/^$1\.\([^.=]*\)=$2\$/\1/p"
+}
+
+note() {
+	echo "ap-netgen: $*" >&2
+	ap_log ap-netgen "$*"
+}
+
+ERRORS=0
+bad() {
+	ERRORS=$((ERRORS + 1))
+	note "$*"
+}
+
+# --- plan: every input checked, nothing written --------------------------
+
+LAN=      # wired members of br-lan
+USED=     # VLANs in use, each with a bridge
+COVERED=  # VLANs the eth3 port carries itself
+SEEN=
+SSIDS=    # <section>=<network>
+
+member() {  # vid netdev
+	if [ "$1" = 1 ]; then
+		ap_list_add LAN "$2"
+	else
+		ap_list_add USED "$1"
+		ap_list_add "VM_$1" "$2"
+	fi
+}
+
+# ethN or ethN.<VID>: a wired member this generator owns.
+is_port() {
+	ip_r=${1#eth}
+	[ "$ip_r" != "$1" ] || return 1
+	case "$ip_r" in
+		''|.*|*.|*.*.*|*[!0-9.]*) return 1 ;;
+	esac
+}
+
+# The list without the wired members, so Wi-Fi or other members stay.
+strip_ports() {
+	sp_out=
+	for sp_t in $1; do
+		is_port "$sp_t" || sp_out=${sp_out:+$sp_out }$sp_t
+	done
+	printf '%s' "$sp_out"
+}
+
+plan_port() {
+	pp=$1
+	pp_errors=$ERRORS
+	pp_if=$(uget "lanports.$pp.ifname")
+	pp_pvid=$(uget "lanports.$pp.pvid")
+	pp_tagged=$(uget "lanports.$pp.tagged")
+
+	case "$pp_if" in
+		eth0|eth1|eth2|eth3) ;;
+		*) bad "$pp: ifname '$pp_if' is not one of eth0-eth3" ;;
+	esac
+	ap_has "$SEEN" "$pp_if" && bad "$pp: ifname '$pp_if' is used by another port"
+	ap_list_add SEEN "$pp_if"
+	if [ -n "$pp_pvid" ]; then
+		if pp_n=$(ap_vid "$pp_pvid") && { [ "$pp_n" = 1 ] || [ "$pp_n" -ge 10 ]; }; then
+			pp_pvid=$pp_n
+		else
+			bad "$pp: PVID '$pp_pvid' is not 1 or 10-4094"
+		fi
+	elif [ -z "$pp_tagged" ]; then
+		bad "$pp: a port without tagged VLANs needs a PVID"
+	fi
+	pp_ok=
+	for pp_t in $pp_tagged; do
+		if ! pp_n=$(ap_vid "$pp_t" 10); then
+			bad "$pp: tagged VLAN '$pp_t' is not 10-4094"
+		elif [ "$pp_n" = "$pp_pvid" ]; then
+			bad "$pp: PVID $pp_pvid is also in the tagged list"
+		else
+			ap_list_add pp_ok "$pp_n"
+		fi
+	done
+	[ "$ERRORS" = "$pp_errors" ] || return 0
+
+	[ -n "$pp_pvid" ] && member "$pp_pvid" "$pp_if"
+	for pp_t in $pp_ok; do
+		member "$pp_t" "$pp_if.$pp_t"
+	done
+	if [ "$pp_if" = eth3 ]; then
+		# The uplink always carries the main network: untagged with
+		# PVID 1, otherwise tagged as VLAN 1.
+		[ "$pp_pvid" = 1 ] || ap_list_add LAN eth3.1
+		ap_list_add COVERED $pp_pvid $pp_ok
+	fi
+}
+
+# A cleared vlan option moves an SSID on a VLAN back to the LAN; an SSID
+# without one on another network (the vendor's station slots) stays.
+plan_ssid() {
+	ps_cur=$(uget "wireless.$1.network")
+	if ! ps_v=$(uget "wireless.$1.vlan"); then
+		case "$ps_cur" in
+			vlan[0-9]*) ps_net=lan ;;
+			*) return 0 ;;
+		esac
+	elif case "$ps_v" in *[!0]*) false ;; esac; then
+		ps_net=lan
+	elif ps_n=$(ap_vid "$ps_v" 10); then
+		ps_net=vlan$ps_n
+		ap_list_add USED "$ps_n"
+	else
+		bad "wireless.$1.vlan '$ps_v' is not 10-4094"
+		return 0
+	fi
+	ap_list_add SSIDS "$1=$ps_net"
+}
+
+valid_ip4() {
+	printf '%s\n' "$1" | awk -F. '
+		NF == 4 {
+			for (i = 1; i <= 4; i++)
+				if ($i !~ /^[0-9]+$/ || $i + 0 > 255)
+					exit 1
+			exit 0
+		}
+		{ exit 1 }'
+}
+
+plan_address() {
+	MODE=$(uget lansettings.settings.mode)
+	IP=$(uget lansettings.settings.ipaddr)
+	MASK=$(uget lansettings.settings.netmask)
+	GW=$(uget lansettings.settings.gateway)
+	DNS=$(uget lansettings.settings.dns | tr ',' ' ')
+	pa_vlan=$(uget lansettings.settings.mgmt_vlan)
+	MODE=${MODE:-dhcp}
+	MASK=${MASK:-255.255.255.0}
+	case "$MODE" in
+		dhcp) ;;
+		static)
+			valid_ip4 "$IP" || bad "static ipaddr '$IP' is not an IPv4 address"
+			valid_ip4 "$MASK" || bad "static netmask '$MASK' is not an IPv4 address"
+			[ -z "$GW" ] || valid_ip4 "$GW" ||
+				bad "static gateway '$GW' is not an IPv4 address"
+			for pa_ip in $DNS; do
+				valid_ip4 "$pa_ip" || bad "static DNS server '$pa_ip' is not an IPv4 address"
+			done
+			;;
+		*) bad "mode '$MODE' is not dhcp or static" ;;
+	esac
+	MGMT=
+	if [ -n "$pa_vlan" ]; then
+		if MGMT=$(ap_vid "$pa_vlan" 10); then
+			ap_list_add USED "$MGMT"
+		else
+			bad "management VLAN '$pa_vlan' is not 10-4094"
+		fi
+	fi
+}
+
+plan() {
+	for pl_f in lanports lansettings wireless network; do
+		[ -r "$CFG_DIR/$pl_f" ] || bad "missing $CFG_DIR/$pl_f"
+	done
+	[ "$ERRORS" = 0 ] || return 1
+	pl_ports=$(sections lanports port)
+	[ -n "$pl_ports" ] || bad "no port sections in $CFG_DIR/lanports"
+	for pl_s in $pl_ports; do
+		plan_port "$pl_s"
+	done
+	for pl_s in $(sections wireless wifi-iface); do
+		plan_ssid "$pl_s"
+	done
+	plan_address
+	# The aliases this generator writes itself do not count.
+	for pl_v in $(uci show network | sed -n -e '/^network\.mgmt\./d' \
+		-e '/^network\.fallback\./d' \
+		-e "s/^network\.[^.=]*\.ifname='@vlan\([0-9]*\)'\$/\1/p"); do
+		pl_n=$(ap_vid "$pl_v" 10) && ap_list_add USED "$pl_n"
+	done
+
+	[ -n "$LAN" ] || bad "no port is in VLAN 1; br-lan needs a wired member"
+	uget network.lan >/dev/null || bad "network.lan is missing"
+	T_lan=
+	ap_list_add T_lan $(strip_ports "$(uget network.lan.ifname)") $LAN
+	for pl_v in $USED; do
+		pl_typ=$(uget "network.vlan$pl_v")
+		[ -z "$pl_typ" ] || [ "$pl_typ" = interface ] ||
+			bad "network.vlan$pl_v exists but is not an interface"
+		pl_typ=$(uget "network.vlan$pl_v.type")
+		[ -z "$pl_typ" ] || [ "$pl_typ" = bridge ] ||
+			bad "network.vlan$pl_v exists but is not a bridge"
+		# eth3 is the uplink trunk: every VLAN bridge has eth3.<VID>
+		# unless the eth3 port itself carries that VLAN.
+		ap_has "$COVERED" "$pl_v" || member "$pl_v" "eth3.$pl_v"
+		eval "pl_m=\${VM_$pl_v:-}"
+		pl_l=
+		ap_list_add pl_l $(strip_ports "$(uget "network.vlan$pl_v.ifname")") $pl_m
+		eval "T_$pl_v=\$pl_l"
+	done
+	[ "$ERRORS" = 0 ]
+}
+
+# --- emit: only what differs ----------------------------------------------
+
+CH_network=0
+CH_wireless=0
+
+# put <config.section[.option]> <value>...: sets it (a list with several
+# values) only when it differs; no value removes it.
+put() {
+	pt=$1
+	shift
+	[ "$(uget "$pt")" = "$*" ] && return 0
+	if [ $# -eq 0 ] || [ -z "$*" ]; then
+		uci delete "$pt"
+	elif [ $# -eq 1 ]; then
+		uci set "$pt=$1"
+	else
+		uci delete "$pt"
+		for pt_v in "$@"; do
+			uci add_list "$pt=$pt_v" || break
+		done
+	fi || {
+		note "cannot write $pt"
+		return 1
+	}
+	eval "CH_${pt%%.*}=1"
+}
+
+interface() {
+	uget "network.$1" >/dev/null || put "network.$1" interface
+}
+
+# Writes the address settings to one interface section: dhcp or static.
+set_address() {
+	if [ "$2" = dhcp ]; then
+		put "network.$1.proto" dhcp &&
+			put "network.$1.defaultroute" 1 &&
+			put "network.$1.metric" 60 &&
+			put "network.$1.ipaddr" &&
+			put "network.$1.netmask" &&
+			put "network.$1.gateway" &&
+			put "network.$1.dns"
+	else
+		put "network.$1.proto" static &&
+			put "network.$1.ipaddr" "$IP" &&
+			put "network.$1.netmask" "$MASK" &&
+			put "network.$1.gateway" "$GW" &&
+			put "network.$1.dns" $DNS &&
+			put "network.$1.defaultroute" &&
+			put "network.$1.metric"
+	fi && put "network.$1.disabled"
+}
+
+# The main LAN carries no address of its own; lan_dhcp stays defined so the
+# DHCP mode can come back without rebuilding it.
+lan_without_address() {
+	put network.lan.proto none &&
+		put network.lan.ipaddr &&
+		put network.lan.netmask &&
+		put network.lan.gateway &&
+		put network.lan.dns
+}
+
+set_fallback() {  # alias watched-interface
+	interface fallback &&
+		put network.fallback.ifname "$1" &&
+		put network.fallback.proto static &&
+		put network.fallback.ipaddr 192.168.10.254 &&
+		put network.fallback.netmask 255.255.255.0 &&
+		put network.fallback.auto 0 &&
+		put network.fallback.ap_watch "$2"
+}
+
+emit_bridges() {
+	put network.lan.ifname "$T_lan" || return 1
+	for eb_v in $USED; do
+		interface "vlan$eb_v" || return 1
+		[ -n "$(uget "network.vlan$eb_v.type")" ] ||
+			put "network.vlan$eb_v.type" bridge || return 1
+		[ -n "$(uget "network.vlan$eb_v.proto")" ] ||
+			put "network.vlan$eb_v.proto" none || return 1
+		eval "put network.vlan$eb_v.ifname \"\$T_$eb_v\"" || return 1
+	done
+	GONE=
+	for eb_s in $(sections network interface); do
+		case "$eb_s" in vlan[0-9]*) ;; *) continue ;; esac
+		eb_n=$(ap_vid "${eb_s#vlan}" 10) || continue
+		ap_has "$USED" "$eb_n" && continue
+		put "network.$eb_s" || return 1
+		GONE="$GONE $eb_s"
+	done
+}
+
+emit_address() {
+	interface lan_dhcp &&
+		put network.lan_dhcp.ifname @lan &&
+		put network.lan_dhcp.proto dhcp || return 1
+	if [ -z "$MGMT" ]; then
+		# DHCP and static are mutually exclusive on the main LAN: the
+		# bridge carries either the upstream lease or one static address.
+		if [ "$MODE" = dhcp ]; then
+			lan_without_address &&
+				put network.lan_dhcp.defaultroute 1 &&
+				put network.lan_dhcp.metric 60 &&
+				put network.lan_dhcp.disabled &&
+				set_fallback @lan lan_dhcp
+		else
+			set_address lan static &&
+				put network.lan_dhcp.disabled 1 &&
+				put network.fallback
+		fi &&
+			put network.lan.ipv6 1 &&
+			put network.lan.rpfilter &&
+			put network.mgmt
+	else
+		lan_without_address &&
+			put network.lan_dhcp.disabled 1 &&
+			put network.lan.ipv6 0 &&
+			put network.lan.rpfilter strict &&
+			interface mgmt &&
+			put network.mgmt.ifname "@vlan$MGMT" &&
+			set_address mgmt "$MODE" &&
+			put network.mgmt.hostname "$(uget network.lan_dhcp.hostname)" || return 1
+		if [ "$MODE" = dhcp ]; then
+			set_fallback "@vlan$MGMT" mgmt
+		else
+			put network.fallback
+		fi
+	fi
+}
+
+emit_ssids() {
+	for es in $SSIDS; do
+		put "wireless.${es%%=*}.network" "${es#*=}" || return 1
+	done
+}
+
+# The Broadcom Wi-Fi bring-up reads the LAN bridge and its ports from NVRAM
+# and appends its own interfaces; it is written only when a name is missing.
+set_nvram() {
+	command -v nvram >/dev/null 2>&1 || return 0
+	sn_want="eth2 eth1 eth0 eth3 wl0 wl1"
+	sn_set=0
+	[ "$(nvram get lan_ifname 2>/dev/null)" = br-lan ] ||
+		{ nvram set lan_ifname=br-lan; sn_set=1; }
+	for sn_key in lan_ifnames br-lan_ifnames; do
+		sn_cur=$(nvram get "$sn_key" 2>/dev/null)
+		for sn_t in $sn_want; do
+			ap_has "$sn_cur" "$sn_t" && continue
+			nvram set "$sn_key=$sn_want"
+			sn_set=1
+			break
+		done
+	done
+	[ "$sn_set" = 0 ] || nvram commit 2>/dev/null
+	return 0
+}
+
+emit() {
+	if ! { emit_bridges && emit_address && emit_ssids; }; then
+		uci revert network
+		uci revert wireless
+		return 1
+	fi
+	for em_c in network wireless; do
+		eval "[ \"\$CH_$em_c\" = 1 ]" || continue
+		uci commit "$em_c" || {
+			note "cannot commit $em_c"
+			return 1
+		}
+	done
+	[ "$CH_network" = 0 ] ||
+		ap_log ap-netgen "network updated (LAN: $T_lan)${GONE:+; removed unused VLAN bridges:$GONE}"
+	[ "$CFG_DIR" = "$LIVE_DIR" ] && set_nvram
+	return 0
+}
+
+generate() {
+	if ! plan; then
+		note "invalid config; nothing changed"
+		return 1
+	fi
+	emit
+}
+
+case "${1:-}" in
+	check) plan ;;
+	generate) generate ;;
+	apply)
+		generate || exit 1
+		if ! "$NET_APPLY" --start >/dev/null 2>&1; then
+			note "the live apply did not start; the change applies at the next boot"
+			exit 0
+		fi
+		echo "Saved; applying it now."
+		;;
+	*)
+		echo "usage: ap-netgen [-c DIR] {check|generate|apply}" >&2
+		exit 2
+		;;
+esac

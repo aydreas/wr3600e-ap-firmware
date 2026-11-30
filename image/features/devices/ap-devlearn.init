@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+# Learns client addresses from ARP and DHCP traffic for the device list.
+
+START=99
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance
+	procd_set_param command /usr/sbin/ap-devlearn
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
+
+# The captures belong to the stopped daemon.
+service_stopped() {
+	. /lib/functions/ap-net.sh
+	[ -r /var/run/ap-devlearn.dump.pid ] &&
+		while read -r pid; do
+			ap_pid_alive "$pid" ap-devlearn-dump && kill "$pid"
+		done </var/run/ap-devlearn.dump.pid
+	rm -f /var/run/ap-devlearn.dump.pid
+}

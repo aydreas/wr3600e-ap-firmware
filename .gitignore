@@ -1,0 +1,11 @@
+/vendor/
+/build/
+/artifacts/
+/backups/
+/dev-ssh-key
+/dev-ssh-key.pub
+/local.env
+/device-info*
+__pycache__/
+*.pyc
+/.claude/

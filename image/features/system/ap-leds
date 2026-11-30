@@ -1,0 +1,549 @@
+#!/bin/sh
+# Live R82 LEDs. "run" is the procd daemon: it checks the status and Wi-Fi
+# inputs every second (hostapd every 5 s while a band is steady), the
+# internet state every 10 s, and writes LED sysfs only when a state changes.
+# SIGHUP re-reads the global LED switch. A steady round starts no process;
+# the waits read a FIFO with a timeout.
+#
+#   ap-leds run           the daemon
+#   ap-leds once          one evaluation (no cached LED state)
+#   ap-leds wait-switch   waits until the daemon has applied the switch
+#
+#   LED          on                   slow blink  fast blink          off
+#   LAN1-3, WAN  link (kernel netdev) -           -                   no link
+#   Wi-Fi bands  hostapd ENABLED      DFS check   restart running, or radio/SSIDs off,
+#                                                 hostapd not up yet  hostapd down
+#                                                 (grace below)
+#   internet     green: the gateway answers; red: no route or no answer,
+#                red slow blink: only the fallback address is up
+#   status       booted               -           network apply       -
+#
+# Every LED is off with no trigger while system.@system[0].leds is 0. While
+# a reset-button hold is past its threshold, every LED blinks: fast, and
+# slowly once the hold reaches 60 s (the file holds the press uptime).
+# AP_LEDS_ROOT prefixes every path but the shared helpers (AP_NET_LIB), so
+# a host check can run it against stand-in files; the commands come from
+# PATH.
+
+ROOT=${AP_LEDS_ROOT:-}
+INTERVAL=${AP_LEDS_INTERVAL:-1}
+TICKS=${AP_LEDS_TICKS:-}
+LEDS=$ROOT/sys/class/leds
+PROC=$ROOT/proc
+ROUTE=$PROC/net/route
+UPTIME=$PROC/uptime
+CFG=$ROOT/etc/config
+RUN=$ROOT/var/run/ap-leds
+NET_LOCK=$ROOT/var/run/ap-net-apply/lock/pid
+RESET_ARMED=$ROOT/var/run/ap-reset.armed
+RESET_SLOW=60
+GW_CACHE=$ROOT/tmp/ap-gateway-
+INET_EVERY=${AP_LEDS_INET_EVERY:-10}
+HAPD_EVERY=5
+# Config re-read even when its file time did not change.
+CONFIG_EVERY=60
+# hostapd may still be starting this long after the vendor restart script
+# exits, and after boot.
+WIFI_GRACE=90
+BOOT_GRACE=180
+# AP slots; the mesh and MLO slots are never queried.
+SLOTS="wl0.1 wl0.2 wl0.5 wl0.6 wl0.7 wl1.1 wl1.2 wl1.5 wl1.6 wl1.7"
+# LAN1=eth2, LAN2=eth1, LAN3=eth0, WAN=eth3.
+PORTS="lan1:eth2 lan2:eth1 lan3:eth0 wan:eth3"
+KEYS="lan1 lan2 lan3 wan status wifi wifi5g internet red"
+NL='
+'
+
+. "${AP_NET_LIB:-/lib/functions/ap-net.sh}"
+
+led_path() {
+	case "$1" in
+		lan1) LP=$LEDS/oem:green:lan1 ;;
+		lan2) LP=$LEDS/oem:green:lan2 ;;
+		lan3) LP=$LEDS/oem:green:lan3 ;;
+		wan) LP=$LEDS/oem:green:wan ;;
+		status) LP=$LEDS/oem:green:status ;;
+		wifi) LP=$LEDS/oem:green:wifi ;;
+		wifi5g) LP=$LEDS/oem:green:wifi5g ;;
+		internet) LP=$LEDS/oem:green:internet ;;
+		red) LP=$LEDS/oem:red:internet ;;
+	esac
+}
+
+w() {
+	echo "$2" >"$LP/$1" 2>/dev/null
+}
+
+set_mode() {  # key mode
+	local max=255
+	led_path "$1"
+	[ -d "$LP" ] || return 0
+	case "$2" in
+		off) w trigger none; w brightness 0 ;;
+		on)
+			w trigger none
+			[ -r "$LP/max_brightness" ] && read -r max <"$LP/max_brightness"
+			w brightness "${max:-255}"
+			;;
+		slow) w trigger timer; w delay_on 1000; w delay_off 1000 ;;
+		fast) w trigger timer; w delay_on 150; w delay_off 150 ;;
+		netdev:*)
+			w trigger netdev
+			w device_name "${2#netdev:}"
+			w link 1
+			w tx 0
+			w rx 0
+			;;
+	esac
+}
+
+led() {  # key mode
+	local cur
+	eval "cur=\${M_$1:-}"
+	[ "$cur" = "$2" ] && return 0
+	set_mode "$1" "$2"
+	eval "M_$1=\$2"
+	CHANGED=1
+}
+
+forget() {
+	local k
+	for k in $KEYS; do
+		eval "M_$k="
+	done
+	HQ_wifi=
+	HQ_wifi5g=
+}
+
+read1() {  # file -> V (first line)
+	V=
+	[ -r "$1" ] || return 1
+	read -r V <"$1"
+	return 0
+}
+
+# Drops the cached state of an LED that something else changed, so the
+# next evaluation writes it again.
+verify() {
+	local k mode t
+	for k in $KEYS; do
+		eval "mode=\${M_$k:-}"
+		[ -n "$mode" ] || continue
+		led_path "$k"
+		read1 "$LP/trigger" || continue
+		case "$V" in
+			*\[*\]*) t=${V#*\[}; t=${t%%\]*} ;;
+			*) t=$V ;;
+		esac
+		case "$mode" in
+			on|off) [ "$t" = none ] || { eval "M_$k="; continue; } ;;
+			slow|fast) [ "$t" = timer ] || { eval "M_$k="; continue; } ;;
+			netdev:*)
+				[ "$t" = netdev ] || { eval "M_$k="; continue; }
+				read1 "$LP/device_name"
+				[ "$V" = "${mode#netdev:}" ] || eval "M_$k="
+				continue
+				;;
+		esac
+		read1 "$LP/brightness" || continue
+		case "$mode:$V" in
+			off:0) ;;
+			off:*|on:0) eval "M_$k=" ;;
+		esac
+	done
+}
+
+read_switch() {
+	uci -q get system.@system[0].leds >"$RUN/leds" 2>/dev/null
+	read1 "$RUN/leds"
+	if [ "$V" = 0 ]; then
+		SWITCH=0
+	else
+		SWITCH=1
+	fi
+	: >"$RUN/system.read" 2>/dev/null
+}
+
+now() {
+	read1 "$UPTIME"
+	NOW=${V%%.*}
+	case "$NOW" in
+		''|*[!0-9]*) NOW=0 ;;
+	esac
+}
+
+# ---- decisions --------------------------------------------------------
+
+# active: enabled BSSes of the band; restart: a Wi-Fi restart runs; hapd: the hostapd state of the band
+# (empty without an answer); wait: hostapd may still be starting.
+wifi_decide() {  # active restart hapd wait -> R
+	if [ "$1" -eq 0 ]; then
+		R=off
+	elif [ "$2" -eq 1 ]; then
+		R=fast
+	else
+		case "$3" in
+			ENABLED) R=on ;;
+			DFS) R=slow ;;
+			*) if [ "$4" -eq 1 ]; then R=fast; else R=off; fi ;;
+		esac
+	fi
+}
+
+# The grace after a restart or boot, from the uptime at which the vendor
+# restart script was last seen.
+wifi_wait() {  # now wifi_last -> WAIT
+	WAIT=0
+	if [ "$1" -lt "$BOOT_GRACE" ]; then
+		WAIT=1
+	elif [ -n "$2" ] && [ $(($1 - $2)) -lt "$WIFI_GRACE" ]; then
+		WAIT=1
+	fi
+}
+
+inet_decide() {  # answer fallback -> RG RR
+	if [ "$1" -eq 1 ]; then
+		RG=on RR=off
+	elif [ "$2" -eq 1 ]; then
+		RG=off RR=slow
+	else
+		RG=off RR=on
+	fi
+}
+
+status_decide() {  # busy -> R
+	if [ "$1" -eq 1 ]; then R=fast; else R=on; fi
+}
+
+# ---- inputs -----------------------------------------------------------
+
+# Enabled AP BSSes in the allowed slots on enabled radios, main first.
+load_wifi() {
+	WIFI_BSS=$(uci -q show wireless 2>/dev/null | awk -v slots=" $SLOTS " '
+		{
+			i = index($0, "=")
+			if (!i) next
+			k = substr($0, 1, i - 1)
+			v = substr($0, i + 1)
+			gsub("\047", "", v)
+			n = split(k, p, ".")
+			if (n == 2) type[p[2]] = v
+			else if (n == 3) opt[p[2], p[3]] = v
+		}
+		END {
+			for (s in type) {
+				if (type[s] != "wifi-iface") continue
+				if (opt[s, "mode"] != "ap" || opt[s, "disabled"] == "1") continue
+				if (opt[s, "mld"] != "") continue
+				dev = opt[s, "device"]
+				if (dev != "" && opt[dev, "disabled"] == "1") continue
+				ifn = opt[s, "ifname"]
+				gsub(/[ \t]/, "", ifn)
+				if (index(slots, " " ifn " ")) print ifn
+			}
+		}' | sort)
+	: >"$RUN/wireless.read" 2>/dev/null
+}
+
+hapd_state() {  # BSS -> HS; returns 1 when hostapd did not reply in time
+	local line rc=0
+	HS=
+	timeout 2 hostapd_cli -i "$1" status >"$RUN/hapd" 2>/dev/null
+	# busybox timeout ends the command with SIGTERM (143), coreutils with 124.
+	case $? in
+		124|143) rc=1 ;;
+	esac
+	while IFS= read -r line; do
+		case "$line" in
+			state=*) HS=${line#state=}; break ;;
+		esac
+	done <"$RUN/hapd"
+	return $rc
+}
+
+# The vendor restart script, from the process command lines (read drops
+# the NUL separators, so the arguments run together).
+vendor_wifi() {
+	local f c
+	for f in "$PROC"/[0-9]*/cmdline; do
+		c=
+		read -r c 2>/dev/null <"$f"
+		case "$c" in
+			[/]sbin/wifi*|/bin/sh[/]sbin/wifi*|sh[/]sbin/wifi*) return 0 ;;
+		esac
+	done
+	return 1
+}
+
+# Whether the band's hostapd state is asked this round: when it is not
+# known, its SSIDs changed, its LED blinks, or HAPD_EVERY rounds passed.
+hapd_due() {  # key active
+	local q a l
+	eval "q=\${HQ_$1:-} a=\${HA_$1:-} l=\${L_$1:-}"
+	[ -n "$q" ] && [ "$a" = "$2" ] || return 0
+	case "$l" in
+		slow|fast) return 0 ;;
+	esac
+	[ $((ROUND - q)) -ge "$HAPD_EVERY" ]
+}
+
+load_restart() {
+	WIFI_LAST=
+	read1 "$RUN/restart" || return 0
+	case "$V" in
+		wifi=[0-9]*) WIFI_LAST=${V#wifi=} ;;
+	esac
+}
+
+eval_wifi() {
+	local b key active restart=0 vendor=0 due=0 hs hung=0
+	A_wifi=
+	A_wifi5g=
+	for b in $WIFI_BSS; do
+		case "$b" in
+			wl1.*) A_wifi="$A_wifi $b" ;;
+			wl0.*) A_wifi5g="$A_wifi5g $b" ;;
+		esac
+	done
+	for key in wifi wifi5g; do
+		eval "active=\$A_$key"
+		[ -n "$active" ] && hapd_due "$key" "$active" && due=1
+	done
+	# The command lines are scanned when hostapd is asked anyway, or while
+	# it does not answer or the vendor restart runs.
+	if { [ "$VSCAN" -eq 1 ] || [ "$due" -eq 1 ]; } && vendor_wifi; then
+		WIFI_LAST=$NOW
+		restart=1
+		vendor=1
+	fi
+	[ "$restart" -eq 1 ] &&
+		echo "wifi=$WIFI_LAST" >"$RUN/restart" 2>/dev/null
+	VSCAN=$vendor
+	for key in wifi wifi5g; do
+		eval "active=\$A_$key"
+		if [ -z "$active" ]; then
+			eval "HQ_$key="
+			wifi_decide 0 0 "" 0
+		elif [ "$restart" -eq 1 ]; then
+			eval "HQ_$key="
+			wifi_decide 1 1 "" 1
+		else
+			if hapd_due "$key" "$active"; then
+				# One hostapd serves both bands and reports one state per
+				# radio; the first answer counts, and a hung hostapd is
+				# asked once per round.
+				hs=
+				for b in $active; do
+					[ "$hung" -eq 1 ] && break
+					hapd_state "$b" || hung=1
+					hs=$HS
+					[ -n "$hs" ] && break
+				done
+				eval "HS_$key=\$hs HQ_$key=\$ROUND HA_$key=\$active"
+			else
+				eval "hs=\$HS_$key"
+			fi
+			[ -n "$hs" ] || VSCAN=1
+			wifi_wait "$NOW" "$WIFI_LAST"
+			wifi_decide 1 0 "$hs" "$WAIT"
+		fi
+		eval "L_$key=\$R"
+		led "$key" "$R"
+	done
+}
+
+# The dashboard's cached result counts when it is newer than the last
+# check here; otherwise one ping.
+gw_answers() {
+	local cache=$GW_CACHE$1 r
+	if [ -f "$cache" ] && [ "$cache" -nt "$RUN/probe" ]; then
+		read1 "$cache"
+		: >"$RUN/probe"
+		[ "$V" = 1 ]
+		return
+	fi
+	ping -c 1 -W 1 -w 1 -q "$1" >/dev/null 2>&1
+	r=$?
+	: >"$RUN/probe"
+	return $r
+}
+
+fallback_up() {
+	local st
+	st=$(ubus -t 2 call network.interface.fallback status 2>/dev/null) || return 1
+	[ "$(printf '%s' "$st" | jsonfilter -e '@.up' 2>/dev/null)" = true ]
+}
+
+eval_inet() {
+	local answer=0 fallback=0
+	if [ -n "$AP_GW" ] && gw_answers "$AP_GW"; then
+		answer=1
+	elif fallback_up; then
+		fallback=1
+	fi
+	inet_decide "$answer" "$fallback"
+	led internet "$RG"
+	led red "$RR"
+}
+
+# ---- evaluation -------------------------------------------------------
+
+write_state() {
+	local k mode out="leds=$SWITCH"
+	for k in $KEYS; do
+		eval "mode=\${M_$k:-}"
+		out="$out$NL$k=$mode"
+	done
+	echo "$out" >"$RUN/state" 2>/dev/null
+}
+
+reset_hold() {
+	local k mode=fast
+	now
+	read1 "$RESET_ARMED"
+	case "$V" in
+		''|*[!0-9]*) ;;
+		*) [ $((NOW - V)) -ge "$RESET_SLOW" ] && mode=slow ;;
+	esac
+	for k in $KEYS; do
+		led "$k" "$mode"
+	done
+}
+
+# inet: 1 also evaluates the internet LEDs.
+evaluate() {
+	local k p busy=0 inet=$1
+	CHANGED=0
+	ROUND=$((ROUND + 1))
+	if [ -e "$RESET_ARMED" ]; then
+		reset_hold
+		HELD=1
+		return 0
+	fi
+	if [ "$HELD" -eq 1 ]; then
+		HELD=0
+		inet=1
+	fi
+	if [ "$SWITCH" -eq 0 ]; then
+		for k in $KEYS; do
+			led "$k" off
+		done
+		return 0
+	fi
+	for p in $PORTS; do
+		led "${p%%:*}" "netdev:${p#*:}"
+	done
+	ap_pid_file "$NET_LOCK" && kill -0 "$AP_PID" 2>/dev/null && busy=1
+	status_decide "$busy"
+	led status "$R"
+	now
+	eval_wifi
+	ap_route_gw "$ROUTE"
+	if [ "$inet" -eq 1 ] || [ "$AP_GW" != "$LAST_GW" ]; then
+		LAST_GW=$AP_GW
+		eval_inet
+	fi
+}
+
+setup() {
+	mkdir -p "$RUN" 2>/dev/null
+	: >"$RUN/probe" 2>/dev/null
+	load_restart
+	read_switch
+	load_wifi
+	LAST_GW=
+	ROUND=0
+	VSCAN=1
+	HELD=0
+}
+
+# Waits INTERVAL seconds without a process: a read with a timeout on a FIFO
+# nobody writes (busybox read takes whole seconds; a trapped signal ends
+# it). Otherwise sleep.
+tick_open() {
+	TICK_FD=0
+	[ -p "$RUN/tick" ] || mkfifo "$RUN/tick" 2>/dev/null
+	[ -p "$RUN/tick" ] && exec 3<>"$RUN/tick" && TICK_FD=1
+}
+
+tick() {
+	if [ "$TICK_FD" -eq 1 ]; then
+		read -t "$INTERVAL" _ <&3 2>/dev/null
+		[ $? -eq 2 ] || return 0
+		TICK_FD=0
+	fi
+	sleep "$INTERVAL" &
+	wait $!
+}
+
+cmd_once() {
+	setup
+	forget
+	evaluate 1
+	write_state
+}
+
+cmd_run() {
+	local tick=0 reload=0
+	trap 'reload=1' HUP
+	setup
+	tick_open
+	forget
+	evaluate 1
+	write_state
+	while :; do
+		if [ -n "$TICKS" ]; then
+			TICKS=$((TICKS - 1))
+			[ "$TICKS" -gt 0 ] || return 0
+		fi
+		# A reload that arrived during the last round is not delayed.
+		[ "$reload" -eq 1 ] || tick
+		tick=$((tick + 1))
+		if [ "$reload" -eq 1 ]; then
+			reload=0
+			read_switch
+			forget
+			load_wifi
+			evaluate 1
+			write_state
+			continue
+		fi
+		if [ $((tick % CONFIG_EVERY)) -eq 0 ]; then
+			read_switch
+			[ "$SWITCH" -eq 1 ] && load_wifi
+		else
+			[ "$CFG/system" -nt "$RUN/system.read" ] && read_switch
+			[ "$SWITCH" -eq 1 ] && [ "$CFG/wireless" -nt "$RUN/wireless.read" ] &&
+				load_wifi
+		fi
+		if [ $((tick % INET_EVERY)) -eq 0 ]; then
+			verify
+			evaluate 1
+		elif [ "$SWITCH" -eq 1 ] || [ "$HELD" -eq 1 ] || [ -e "$RESET_ARMED" ]; then
+			evaluate 0
+		fi
+		[ "$CHANGED" -eq 1 ] && write_state
+	done
+}
+
+# Reads the switch itself: the daemon's files stay the daemon's.
+cmd_wait_switch() {
+	local n=0 want=1
+	[ "$(uci -q get system.@system[0].leds 2>/dev/null)" = 0 ] && want=0
+	while [ "$n" -lt 25 ]; do
+		grep -qx "leds=$want" "$RUN/state" 2>/dev/null && return 0
+		usleep 100000 2>/dev/null || sleep 1
+		n=$((n + 1))
+	done
+	return 1
+}
+
+case "${1:-}" in
+	run) cmd_run ;;
+	once) cmd_once ;;
+	wait-switch) cmd_wait_switch ;;
+	*)
+		echo "usage: ap-leds run|once|wait-switch" >&2
+		exit 2
+		;;
+esac

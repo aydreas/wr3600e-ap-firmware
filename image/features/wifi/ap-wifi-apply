@@ -1,0 +1,98 @@
+#!/bin/sh
+# The ucitrack command for the wireless config: luci-reload runs it after a
+# Wi-Fi save. A config hostapd would refuse, or one the wired-network
+# generator refuses (a VLAN SSID would come up on the main LAN), is not
+# applied; otherwise every VLAN SSID gets its bridge and the vendor
+# /sbin/wifi restarts every SSID.
+#
+#   ap-wifi-apply          check, VLAN bridges, vendor restart
+#   ap-wifi-apply --check  only the check (the Save & Apply dialog)
+
+CFG_DIR=${AP_WIFI_CONFIG_DIR:-/etc/config}
+INVALID=${AP_WIFI_INVALID:-/var/run/ap-wifi-apply.invalid}
+NETGEN=${AP_WIFI_NETGEN:-/usr/sbin/ap-netgen}
+WIFI=${AP_WIFI_CMD:-/sbin/wifi}
+SYS=${AP_WIFI_SYS:-/sys/class/net}
+
+u() {
+	uci -q -c "$CFG_DIR" "$@" 2>/dev/null
+}
+
+ifaces() {
+	u show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'
+}
+
+# bytes <value> [tr-set]: the bytes of value outside the set; ${#v} counts
+# characters in a UTF-8 shell.
+bytes() {
+	printf '%s' "$1" | LC_ALL=C tr -d "${2:-}" | wc -c | tr -d ' '
+}
+
+# One line per AP slot hostapd would refuse. A single hostapd serves every
+# BSS of both radios, disabled and deleted slots included, and refuses the
+# whole config on one bad BSS. The mesh and MLO slots are never edited
+# here. The encryption set is the one bcm_uci2nv.sh supports. One more line
+# when the wired-network generator refuses the config.
+problems() {
+	local sec ssid enc key n
+	for sec in $(ifaces); do
+		[ "$(u get "wireless.$sec.mode")" = ap ] || continue
+		[ -z "$(u get "wireless.$sec.mld")" ] || continue
+		case "$(u get "wireless.$sec.ifname")" in
+			wl[01].[34]) continue ;;
+			wl[01].[1-7]) ;;
+			*) continue ;;
+		esac
+		ssid=$(u get "wireless.$sec.ssid")
+		n=$(bytes "$ssid")
+		[ "$n" -ge 1 ] && [ "$n" -le 32 ] || echo "$sec: the SSID is $n bytes (1-32)"
+		enc=$(u get "wireless.$sec.encryption")
+		case "$enc" in
+			''|none) continue ;;
+			psk|psk2|psk-mixed|psk3|psk2psk3) ;;
+			*) echo "$sec: encryption '$enc' is not supported"; continue ;;
+		esac
+		key=$(u get "wireless.$sec.key")
+		n=$(bytes "$key")
+		[ "$n" -eq 64 ] && [ "$(bytes "$key" '0-9A-Fa-f')" -eq 0 ] && continue
+		[ "$n" -ge 8 ] && [ "$n" -le 63 ] && [ "$(bytes "$key" ' -~')" -eq 0 ] && continue
+		echo "$sec: the key is $n bytes or not printable (8-63 characters or 64 hex digits)"
+	done
+	[ -x "$NETGEN" ] && ! "$NETGEN" -c "$CFG_DIR" check >/dev/null 2>&1 &&
+		echo "the network or SSID VLAN settings are invalid (ap-netgen check)"
+}
+
+# The reasons stay in the marker until a save passes.
+check() {
+	local p
+	p=$(problems)
+	[ -z "$p" ] && rm -f "$INVALID" && return 0
+	printf '%s\n' "$p" | tee "$INVALID" | logger -t ap-wifi-apply 2>/dev/null
+	return 1
+}
+
+# The restart adds each enabled BSS to the bridge of its network but never
+# takes it off the old one, so a moved BSS leaves it here first; a new VLAN
+# bridge exists once netifd reloaded the network config.
+vlans() {
+	local before sec bss net cur
+	[ -x "$NETGEN" ] || return 0
+	before=$(u export network | sha256sum)
+	"$NETGEN" -c "$CFG_DIR" generate >/dev/null 2>&1
+	[ "$(u export network | sha256sum)" = "$before" ] || ubus call network reload
+	for sec in $(ifaces); do
+		[ "$(u get "wireless.$sec.disabled")" = 1 ] && continue
+		bss=$(u get "wireless.$sec.ifname")
+		case "$bss" in wl[01].[34]) continue ;; wl[01].[1-7]) ;; *) continue ;; esac
+		net=$(u get "wireless.$sec.network")
+		cur=$(readlink "$SYS/$bss/master" 2>/dev/null)
+		case "$cur" in */br-*) cur=${cur##*/br-} ;; *) continue ;; esac
+		[ "$cur" = "${net:-lan}" ] ||
+			ubus call "network.interface.$cur" remove_device "{ \"name\": \"$bss\" }"
+	done
+}
+
+check || exit 1
+[ "${1:-}" = --check ] && exit 0
+vlans >/dev/null 2>&1
+exec "$WIFI"

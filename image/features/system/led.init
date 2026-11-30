@@ -1,0 +1,23 @@
+#!/bin/sh /etc/rc.common
+# Live LEDs; a reload re-reads the LED switch and returns once it is
+# applied.
+
+START=99
+USE_PROCD=1
+PROG=/usr/sbin/ap-leds
+
+start_service() {
+	procd_open_instance
+	procd_set_param command "$PROG" run
+	procd_set_param respawn
+	procd_close_instance
+}
+
+reload_service() {
+	if procd_running led; then
+		procd_send_signal led
+	else
+		start
+	fi
+	"$PROG" wait-switch
+}

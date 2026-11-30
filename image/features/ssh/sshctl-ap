@@ -1,0 +1,230 @@
+#!/bin/sh
+# SSH for the SSH page and the dropbear init. The switch is the UCI
+# dropbear enable flag, which the vendor init applies under procd; the keys
+# are /etc/dropbear/authorized_keys, the only file dropbear reads for root.
+#
+#   sshctl-ap boot             from the init at boot, before dropbear starts
+#   sshctl-ap enable|disable   set the flag and reload dropbear
+#   sshctl-ap status
+#   sshctl-ap keys <file>      check and install a key list
+#
+# SSHCTL_PREFIX prefixes every path (configs, keys, init script, /rom,
+# /proc) so the checks run in a temporary tree.
+
+set -u
+
+PREFIX=${SSHCTL_PREFIX:-}
+case "$PREFIX" in
+	/) PREFIX= ;;
+	*/) PREFIX=${PREFIX%/} ;;
+esac
+
+LOG=${SSHCTL_LOG:-$PREFIX/var/run/sshctl.log}
+CONF=$PREFIX/etc/config
+INIT=$PREFIX/etc/init.d/dropbear
+FLAG=$PREFIX/etc/ssh-disabled
+ROM=$PREFIX/rom
+KEYDIR=$PREFIX/etc/dropbear
+KEYFILE=$KEYDIR/authorized_keys
+OLDKEY=$PREFIX/root/.ssh/authorized_keys
+PROC=$PREFIX/proc
+SEC=dropbear.@dropbear[0]
+keytmp=
+
+log() {
+	mkdir -p "$(dirname "$LOG")" 2>/dev/null
+	printf '%s %s\n' "$(date '+%F %X')" "$*" >>"$LOG" 2>/dev/null
+}
+
+u() {
+	mkdir -p "$PREFIX/tmp/.uci" 2>/dev/null
+	uci -q -c "$CONF" -t "$PREFIX/tmp/.uci" "$@"
+}
+
+# A line that is neither empty nor a comment.
+has_keys() {
+	grep -q '^[[:space:]]*[^#[:space:]]' "$KEYFILE" 2>/dev/null
+}
+
+listening() {
+	awk '$2 ~ /:0016$/ && $4 == "0A" { found = 1 } END { exit !found }' \
+		"$PROC/net/tcp" "$PROC/net/tcp6" 2>/dev/null
+}
+
+do_boot() {
+	local k v changed=
+
+	# Root's key copy of an older build: dropbear never reads it, and a
+	# reset keeps dot-directories.
+	if [ -e "$OLDKEY" ]; then
+		rm -f "$OLDKEY"
+		rmdir "${OLDKEY%/*}" 2>/dev/null
+		log "boot: removed $OLDKEY"
+	fi
+
+	# A development build: SSH on port 22, key logins only and the build's
+	# key, whatever the kept settings say.
+	if [ -s "$ROM/etc/ssh-build-key" ]; then
+		mkdir -p "$KEYDIR" && chmod 700 "$KEYDIR"
+		while IFS= read -r k; do
+			[ -n "$k" ] || continue
+			grep -qxF "$k" "$KEYFILE" 2>/dev/null || echo "$k" >>"$KEYFILE"
+		done <"$ROM/etc/ssh-build-key"
+		chmod 600 "$KEYFILE"
+		cmp -s "$ROM/etc/config/dropbear" "$CONF/dropbear" ||
+			cp "$ROM/etc/config/dropbear" "$CONF/dropbear"
+		return 0
+	fi
+
+	[ -e "$CONF/dropbear" ] || : >"$CONF/dropbear"
+	[ -n "$(u get "$SEC")" ] || u add dropbear dropbear >/dev/null
+	# Kept settings of a build that switched SSH with /etc/ssh-disabled
+	# have no enable option: the flag (shipped by the public image, or set
+	# on the page) means off, otherwise a saved key means on.
+	if [ -z "$(u get "$SEC.enable")" ]; then
+		if [ ! -e "$FLAG" ] && has_keys; then v=1; else v=0; fi
+		u set "$SEC.enable=$v"
+		changed=1
+		log "boot: enable=$v from the previous SSH switch"
+	fi
+	for k in PasswordAuth RootPasswordAuth; do
+		[ "$(u get "$SEC.$k")" = 0 ] && continue
+		u set "$SEC.$k=0"
+		changed=1
+	done
+	[ -z "$changed" ] || u commit dropbear
+}
+
+# Sets the flag, reloads dropbear and waits for the listener to follow.
+switch() {  # 1|0
+	local i=0
+	if [ "$(u get "$SEC")" != dropbear ]; then
+		log "switch: no dropbear section"
+		return 1
+	fi
+	if [ "$(u get "$SEC.enable")" != "$1" ]; then
+		u set "$SEC.enable=$1" && u commit dropbear || {
+			log "switch: cannot save enable=$1"
+			return 1
+		}
+	fi
+	"$INIT" reload >/dev/null 2>&1
+	while [ "$i" -lt 10 ]; do
+		if listening; then
+			[ "$1" = 1 ] && break
+		else
+			[ "$1" = 0 ] && break
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	if [ "$i" -ge 10 ]; then
+		log "switch: enable=$1 saved; the listener did not follow within ${i}s"
+		return 1
+	fi
+	log "switch: enable=$1"
+}
+
+do_keys() {
+	local src line probe kind blob core count
+
+	src=${1:-}
+	if [ -z "$src" ] || [ ! -f "$src" ]; then
+		log "keys: missing input file"
+		echo "usage: sshctl-ap keys <file>" >&2
+		return 1
+	fi
+
+	keytmp=$(mktemp "${TMPDIR:-/tmp}/sshctl-keys.XXXXXX") || {
+		log "keys: cannot create a temporary file"
+		return 1
+	}
+	trap 'rm -f "$keytmp"' EXIT INT TERM HUP
+	: >"$keytmp"
+	count=0
+
+	while IFS= read -r line || [ -n "$line" ]; do
+		line=$(printf '%s' "$line" | tr -d '\r')
+		probe=$(printf '%s' "$line" | sed 's/^[[:space:]]*//')
+		case "$probe" in
+			''|'#'*)
+				printf '%s\n' "$line" >>"$keytmp"
+				continue
+				;;
+		esac
+
+		case "$line" in
+			[[:space:]]*)
+				log "keys: rejected leading whitespace"
+				echo "invalid key line" >&2
+				return 1
+				;;
+		esac
+
+		kind=$(printf '%s\n' "$line" | awk '{print $1}')
+		blob=$(printf '%s\n' "$line" | awk '{print $2}')
+		case "$kind" in
+			ssh-*|ecdsa-*|sk-*) ;;
+			*)
+				log "keys: rejected key type ${kind:-<empty>}"
+				echo "invalid key type: ${kind:-empty}" >&2
+				return 1
+				;;
+		esac
+		core=$(printf '%s' "$blob" | sed 's/=*$//')
+		case "$core" in
+			''|*[!A-Za-z0-9+/]*)
+				log "keys: rejected base64 data for $kind"
+				echo "invalid base64 key data" >&2
+				return 1
+				;;
+		esac
+		[ ${#core} -ge 8 ] || {
+			log "keys: rejected short base64 data for $kind"
+			echo "invalid base64 key data" >&2
+			return 1
+		}
+		count=$((count + 1))
+		printf '%s\n' "$line" >>"$keytmp"
+	done <"$src"
+
+	mkdir -p "$KEYDIR" || {
+		log "keys: cannot create $KEYDIR"
+		return 1
+	}
+	chmod 700 "$KEYDIR" 2>/dev/null
+
+	if ! (umask 077; cat "$keytmp" >"$KEYFILE.$$") ||
+		! mv "$KEYFILE.$$" "$KEYFILE"; then
+		rm -f "$KEYFILE.$$"
+		log "keys: cannot write $KEYFILE"
+		return 1
+	fi
+
+	log "keys: wrote $count key line(s) to $KEYFILE"
+	return 0
+}
+
+do_status() {
+	local n=0
+
+	echo "enabled=$(u get "$SEC.enable")"
+	echo "dropbear=$(listening && echo running || echo stopped)"
+	[ -f "$KEYFILE" ] && n=$(grep -c '^[[:space:]]*[^#[:space:]]' "$KEYFILE")
+	echo "keys=$n"
+}
+
+case "${1:-}" in
+	boot) do_boot ;;
+	enable) switch 1 ;;
+	disable) switch 0 ;;
+	status) do_status ;;
+	keys)
+		shift
+		do_keys "${1:-}"
+		;;
+	*)
+		echo "usage: sshctl-ap boot|enable|disable|status|keys <file>" >&2
+		exit 2
+		;;
+esac

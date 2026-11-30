@@ -1,0 +1,691 @@
+#!/usr/bin/lua
+-- Learns the IPv4 address of each client from the ARP and DHCP traffic that
+-- crosses the AP, and its name from its own DHCP requests. Each port of a
+-- br-* bridge that is up gets its own tcpdump: the bridge itself misses
+-- what it forwards port to port, and a capture on all interfaces makes the
+-- kernel log every frame the archer device sends. The ports are looked up
+-- again every few seconds, so ports added or removed later are covered and
+-- a capture that ends is started again. The kernel filter passes only ARP
+-- and DHCP (client to server and server to client), and no interface goes
+-- into promiscuous mode. Only the captures are read: no netfilter, no
+-- bridge hook, nothing that forwards. The captures run as
+-- /usr/sbin/ap-devlearn-dump, a copy of tcpdump, so the vendor Packet
+-- Capture page (pidof/killall tcpdump) does not see them; the pid file
+-- holds their pids, one per line.
+--
+-- The table holds one line per client, "MAC IP BRIDGE SEEN [NAME]", with
+-- SEEN in seconds of uptime, BRIDGE from the bridge forwarding tables and
+-- IP "-" while only a name is known. NAME is the DHCP host name (option 12,
+-- else the first label of option 81), limited to letters, digits, ".", "_"
+-- and "-"; a line without one has four fields. Entries not seen for a day
+-- are dropped together with their name.
+--
+-- Options (for tests): --stdin reads tcpdump text from standard input and
+-- exits at its end, a line "@PORT" switching to that port's capture;
+-- --ports prints the ports that get a capture and exits; --table FILE,
+-- --uptime FILE, --sys DIR and --pid FILE replace /tmp/ap-devlearn.table,
+-- /proc/uptime, /sys/class/net and the pid file.
+
+local TABLE = "/tmp/ap-devlearn.table"
+local UPTIME = "/proc/uptime"
+local SYS = "/sys/class/net"
+local PIDFILE = "/var/run/ap-devlearn.dump.pid"
+local STDIN = false
+local PORTS = false
+
+local MAX_AGE = 86400
+local MAX_ENTRIES = 512
+-- A new or changed address is written at once, a refreshed one at most
+-- this often. A device whose address changes again within this time (a
+-- router answering for several networks with one MAC) counts as refreshed.
+local REFRESH = 60
+-- The bridge of a known client is looked up again after this long.
+local RELOOK = 300
+
+local DUMP = "/usr/sbin/ap-devlearn-dump"
+-- -Q in: each frame on the port it enters; -B: a 128 KiB ring per capture
+-- (the filter passes a few frames a second).
+local DUMP_ARGS = { "-p", "-Q", "in", "-l", "-n", "-t", "-e", "-v", "-s", "600", "-B", "128",
+	"arp or (udp and ((src port 67 and dst port 68) or (src port 68 and dst port 67)))" }
+-- The ports are looked up this often (seconds). A capture that ends within
+-- LIVED seconds of its start waits twice as long as the last time before
+-- the next one, at most RETRY_MAX.
+local SCAN = 5
+local LIVED = 30
+local RETRY_MAX = 300
+
+local i = 1
+while arg[i] do
+	local a = arg[i]
+	if a == "--stdin" then
+		STDIN = true
+	elseif a == "--ports" then
+		PORTS = true
+	elseif a == "--pid" and arg[i + 1] then
+		PIDFILE = arg[i + 1]
+		i = i + 1
+	elseif a == "--table" and arg[i + 1] then
+		TABLE = arg[i + 1]
+		i = i + 1
+	elseif a == "--uptime" and arg[i + 1] then
+		UPTIME = arg[i + 1]
+		i = i + 1
+	elseif a == "--sys" and arg[i + 1] then
+		SYS = arg[i + 1]
+		i = i + 1
+	else
+		io.stderr:write("usage: ap-devlearn [--stdin | --ports] [--table FILE] [--uptime FILE] [--sys DIR] [--pid FILE]\n")
+		os.exit(2)
+	end
+	i = i + 1
+end
+
+local MAC = "%x%x:%x%x:%x%x:%x%x:%x%x:%x%x"
+local IP = "%d+%.%d+%.%d+%.%d+"
+
+local function read_file(path, mode)
+	local f = io.open(path, mode or "r")
+	if not f then
+		return nil
+	end
+	local data = f:read("*a")
+	f:close()
+	return data
+end
+
+local function uptime()
+	return tonumber((read_file(UPTIME) or ""):match("^(%d+)")) or 0
+end
+
+-- Unicast, non-zero station addresses only.
+local function valid_mac(mac)
+	if not mac or not mac:match("^" .. MAC .. "$") or mac == "00:00:00:00:00:00" then
+		return false
+	end
+	return tonumber(mac:sub(1, 2), 16) % 2 == 0
+end
+
+-- Host addresses only: no 0/8, loopback, multicast or broadcast.
+local function valid_ip(ip)
+	local a, b, c, d = (ip or ""):match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+	a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+	if not (a and b and c and d) or b > 255 or c > 255 or d > 255 then
+		return false
+	end
+	return a > 0 and a < 224 and a ~= 127
+end
+
+local entries = {}
+local count = 0
+local last_write = -REFRESH
+
+local NAME_MAX = 63
+
+local function valid_name(name)
+	return name and #name <= NAME_MAX and name:match("^%w[%w%._%-]*$") ~= nil
+end
+
+local function load()
+	for line in (read_file(TABLE) or ""):gmatch("[^\n]+") do
+		local mac, ip, bridge, seen, name = line:match("^(" .. MAC .. ") (%S+) (%S+) (%d+) (%S+)$")
+		if not mac then
+			mac, ip, bridge, seen = line:match("^(" .. MAC .. ") (%S+) (%S+) (%d+)$")
+		elseif not valid_name(name) then
+			mac = nil
+		end
+		if ip == "-" and not name or ip ~= "-" and not valid_ip(ip) then
+			mac = nil
+		end
+		if mac and not entries[mac] then
+			entries[mac] = {
+				ip = ip ~= "-" and ip or nil, bridge = bridge, seen = tonumber(seen),
+				changed = -REFRESH, name = name, named = -REFRESH,
+			}
+			count = count + 1
+		end
+	end
+end
+
+local function save(now)
+	local list = {}
+	for mac, e in pairs(entries) do
+		if now - e.seen > MAX_AGE or e.seen > now then
+			entries[mac] = nil
+			count = count - 1
+		else
+			list[#list + 1] = mac
+		end
+	end
+	table.sort(list, function(a, b)
+		return entries[a].seen > entries[b].seen
+	end)
+	for n = MAX_ENTRIES + 1, #list do
+		entries[list[n]] = nil
+		count = count - 1
+		list[n] = nil
+	end
+	local tmp = TABLE .. ".tmp"
+	local f = io.open(tmp, "w")
+	if not f then
+		return
+	end
+	for _, mac in ipairs(list) do
+		local e = entries[mac]
+		f:write(string.format("%s %s %s %d%s\n", mac, e.ip or "-", e.bridge or "-", e.seen,
+			e.name and " " .. e.name or ""))
+	end
+	f:close()
+	os.rename(tmp, TABLE)
+	last_write = now
+end
+
+local have_fs, fs = pcall(require, "nixio.fs")
+
+-- The entries of a directory with plain names, sorted.
+local function dir(path)
+	local list = {}
+	if have_fs then
+		local it = fs.dir(path)
+		for name in it or function() end do
+			list[#list + 1] = name
+		end
+	else
+		local p = io.popen("ls '" .. path .. "' 2>/dev/null")
+		if p then
+			for name in p:lines() do
+				list[#list + 1] = name
+			end
+			p:close()
+		end
+	end
+	local plain = {}
+	for _, name in ipairs(list) do
+		if name:match("^[%w%._%-]+$") then
+			plain[#plain + 1] = name
+		end
+	end
+	table.sort(plain)
+	return plain
+end
+
+local function bridges()
+	return dir(SYS)
+end
+
+-- The ports of the br-* bridges as a set: those in running as they are,
+-- the others only while their interface is up.
+local function bridge_ports(running)
+	local ports = {}
+	for _, br in ipairs(dir(SYS)) do
+		if br:match("^br%-") then
+			for _, port in ipairs(dir(SYS .. "/" .. br .. "/brif")) do
+				local up = running[port]
+				if not up then
+					local flags = tonumber((read_file(SYS .. "/" .. port .. "/flags") or ""):match("^0x%x+") or "")
+					up = flags and flags % 2 == 1
+				end
+				if up then
+					ports[port] = true
+				end
+			end
+		end
+	end
+	return ports
+end
+
+-- struct __fdb_entry: mac[6], port_no, is_local, ageing timer (4), port_hi,
+-- pad, unused (2): 16 bytes per learned address.
+local function find_bridge(mac)
+	local want = mac:gsub(":", ""):lower()
+	for _, name in ipairs(bridges()) do
+		local data = read_file(SYS .. "/" .. name .. "/brforward", "rb")
+		if data then
+			for off = 1, #data - 15, 16 do
+				if data:byte(off + 7) == 0 then
+					local m = string.format("%02x%02x%02x%02x%02x%02x", data:byte(off, off + 5))
+					if m == want then
+						return name
+					end
+				end
+			end
+		end
+	end
+	return "-"
+end
+
+-- The entry of a station address, created when new.
+local function entry(mac)
+	local e = entries[mac]
+	if e then
+		return e, false
+	end
+	e = { changed = -REFRESH, named = -REFRESH }
+	entries[mac] = e
+	count = count + 1
+	return e, true
+end
+
+-- Marks the entry seen, looks its bridge up when due and writes the table
+-- when the change is urgent or the last write is old enough.
+local function seen(mac, e, urgent, now, evict)
+	e.seen = now
+	if urgent or now - (e.looked or -RELOOK) >= RELOOK then
+		local bridge = find_bridge(mac)
+		e.looked = now
+		if bridge ~= e.bridge then
+			e.bridge = bridge
+			urgent = true
+		end
+	end
+	if evict then
+		evict()
+	end
+	if urgent or now - last_write >= REFRESH or count > MAX_ENTRIES then
+		save(now)
+	end
+end
+
+local function learn(mac, ip, now)
+	mac = (mac or ""):upper()
+	if not valid_mac(mac) or not valid_ip(ip) then
+		return
+	end
+	local e, urgent = entry(mac)
+	local moved = false
+	if e.ip ~= ip then
+		moved = true
+		urgent = urgent or now - e.changed >= REFRESH
+		e.ip, e.changed = ip, now
+	end
+	-- An address now held by this client leaves its previous holder on the
+	-- same bridge; a holder with a name keeps the name.
+	seen(mac, e, urgent, now, moved and function()
+		for m, o in pairs(entries) do
+			if m ~= mac and o.ip == ip and (o.bridge == e.bridge or o.bridge == "-" or e.bridge == "-") then
+				if o.name then
+					o.ip = nil
+				else
+					entries[m] = nil
+					count = count - 1
+				end
+			end
+		end
+	end)
+end
+
+local function learn_name(mac, name, now)
+	mac = (mac or ""):upper()
+	if not valid_mac(mac) or not valid_name(name) then
+		return
+	end
+	local e, urgent = entry(mac)
+	if e.name ~= name then
+		urgent = urgent or now - e.named >= REFRESH
+		e.name, e.named = name, now
+	end
+	seen(mac, e, urgent, now)
+end
+
+-- tcpdump prints a byte above 0x7f as "M-" and its low seven bits, and a
+-- control byte as "^" and the byte xor 0x40. One { text, byte } per byte.
+local function unprint(s)
+	local list, i = {}, 1
+	while i <= #s do
+		local text = s:match("^M%-%^.", i) or s:match("^M%-.", i) or s:match("^%^.", i) or s:sub(i, i)
+		local b = text:byte(-1)
+		if text:sub(-2, -2) == "^" then
+			b = b >= 64 and b - 64 or b + 64
+		end
+		if text:sub(1, 2) == "M-" then
+			b = b + 128
+		end
+		list[#list + 1] = { text = text, byte = b }
+		i = i + #text
+	end
+	return list
+end
+
+-- Length of a valid UTF-8 sequence of "M-" bytes at list[i], or nil: plain
+-- names such as "ADAM-PC" also print "M-".
+local function utf8_len(list, i)
+	local b = list[i].byte
+	local need = (b >= 0xC2 and b <= 0xDF and 1) or (b >= 0xE0 and b <= 0xEF and 2) or
+		(b >= 0xF0 and b <= 0xF4 and 3)
+	if not need or list[i].text:sub(1, 2) ~= "M-" then
+		return nil
+	end
+	for k = 1, need do
+		local u = list[i + k]
+		if not u or u.text:sub(1, 2) ~= "M-" or u.byte > 0xBF then
+			return nil
+		end
+	end
+	return need + 1
+end
+
+-- A name from printed bytes: non-ASCII text, control bytes and any other
+-- character outside letters, digits, ".", "_" and "-" become one "-".
+local function clean(list, first, last)
+	local out, i = {}, first
+	while i <= last do
+		local u = list[i]
+		local n = utf8_len(list, i)
+		if n then
+			out[#out + 1] = " "
+			i = i + n
+		else
+			out[#out + 1] = (u.byte < 32 or u.byte == 127) and " " or u.text
+			i = i + 1
+		end
+	end
+	local name = table.concat(out):gsub("[^%w%._%-]+", "-"):gsub("^[%.%-]+", "")
+	name = name:sub(1, NAME_MAX):gsub("[%.%-]+$", "")
+	return valid_name(name) and name or nil
+end
+
+local function host_name(text)
+	local list = unprint(text)
+	return clean(list, 1, #list)
+end
+
+-- Option 81: the first label of the name, which is in DNS wire format
+-- (length-prefixed labels) when the E flag is set.
+local function fqdn_name(flags, text)
+	local list = unprint(text)
+	if (flags:match("%[(%u+)%]") or ""):find("E", 1, true) then
+		local len = list[1] and list[1].byte or 0
+		if len < 1 or len > NAME_MAX or len + 1 > #list then
+			return nil
+		end
+		return clean(list, 2, len + 1)
+	end
+	return (host_name(text) or ""):match("^[^%.]+")
+end
+
+-- A parser for the tcpdump -e -v text of one port: parse(line, now) and
+-- finish(now). A record starts with the link-layer source and destination;
+-- ARP fits on that line, DHCP goes on over indented lines. A reply is taken
+-- at its DHCP-Message ACK. A request teaches its chaddr's name at the
+-- Hostname option, or from the FQDN option once the record ends without
+-- one.
+local HEADER = "^(" .. MAC .. ") > " .. MAC .. ", ethertype "
+
+local function parser()
+	local dhcp
+
+	local function end_record(now)
+		if dhcp and dhcp.request and dhcp.fqdn and not dhcp.named then
+			learn_name(dhcp.chaddr, dhcp.fqdn, now)
+		end
+		dhcp = nil
+	end
+
+	local function parse(line, now)
+		local src = line:match(HEADER)
+		if src then
+			end_record(now)
+			local spa = line:match("Request who%-has .- tell (" .. IP .. ")")
+			if spa then
+				learn(src, spa, now)
+				return
+			end
+			local rip, rmac = line:match("Reply (" .. IP .. ") is%-at (" .. MAC .. ")")
+			if rip then
+				learn(rmac, rip, now)
+				return
+			end
+			if line:find("ethertype IPv4", 1, true) then
+				dhcp = {}
+			end
+			return
+		end
+		if not dhcp then
+			return
+		end
+		if line:find("BOOTP/DHCP, Request", 1, true) then
+			dhcp.request = true
+			return
+		end
+		local v = line:match("^%s+Your%-IP (" .. IP .. ")")
+		if v then
+			dhcp.yiaddr = v
+			return
+		end
+		v = line:match("^%s+Client%-IP (" .. IP .. ")")
+		if v then
+			dhcp.ciaddr = v
+			return
+		end
+		v = line:match("^%s+Client%-Ethernet%-Address (" .. MAC .. ")")
+		if v then
+			dhcp.chaddr = v
+			return
+		end
+		if dhcp.request then
+			v = line:match('^%s+Hostname Option 12, length %d+: "(.*)"$')
+			if v then
+				dhcp.named = true
+				learn_name(dhcp.chaddr, host_name(v), now)
+				return
+			end
+			local flags
+			flags, v = line:match('^%s+FQDN Option 81, length %d+: ([^"]*)"(.*)"$')
+			if v then
+				dhcp.fqdn = fqdn_name(flags, v)
+			end
+			return
+		end
+		local msg = line:match("DHCP%-Message.-: (%a+)")
+		if msg then
+			if msg == "ACK" and dhcp.chaddr then
+				learn(dhcp.chaddr, dhcp.yiaddr or dhcp.ciaddr, now)
+			end
+			dhcp = nil
+		end
+	end
+
+	return parse, end_record
+end
+
+-- Stops the captures of an earlier run.
+local function kill_stale()
+	for pid in (read_file(PIDFILE) or ""):gmatch("(%d+)\n") do
+		if (read_file("/proc/" .. pid .. "/comm") or ""):match("^ap%-devlearn%-dum") then
+			os.execute("kill " .. pid .. " 2>/dev/null")
+		end
+	end
+	os.remove(PIDFILE)
+end
+
+if PORTS then
+	local list = {}
+	for port in pairs(bridge_ports({})) do
+		list[#list + 1] = port
+	end
+	table.sort(list)
+	for _, port in ipairs(list) do
+		print(port)
+	end
+	os.exit(0)
+end
+
+load()
+save(uptime())
+
+if STDIN then
+	local parsers, cur = {}, nil
+	local function use(port)
+		if not parsers[port] then
+			local parse, finish = parser()
+			parsers[port] = { parse = parse, finish = finish }
+		end
+		cur = parsers[port]
+	end
+	use("-")
+	for line in io.lines() do
+		local port = line:match("^@(%S+)$")
+		if port then
+			use(port)
+		else
+			cur.parse(line, uptime())
+		end
+	end
+	for _, p in pairs(parsers) do
+		p.finish(uptime())
+	end
+	save(uptime())
+	os.exit(0)
+end
+
+local nixio = require "nixio"
+
+-- port -> { pid, fd, buf, parse, finish, started }
+local caps = {}
+-- The poll set, rebuilt when the captures change.
+local pollset, pollports
+-- port -> { at, delay }: when the port's next capture may start.
+local retry = {}
+
+local function write_pids()
+	local list = {}
+	for _, c in pairs(caps) do
+		list[#list + 1] = c.pid .. "\n"
+	end
+	local tmp = PIDFILE .. ".tmp"
+	local f = io.open(tmp, "w")
+	if f then
+		f:write(table.concat(list))
+		f:close()
+		os.rename(tmp, PIDFILE)
+	end
+end
+
+local function start(port, now)
+	local r, w = nixio.pipe()
+	if not r then
+		return
+	end
+	local pid = nixio.fork()
+	if pid == 0 then
+		r:close()
+		for _, c in pairs(caps) do
+			c.fd:close()
+		end
+		nixio.dup(w, nixio.stdout)
+		w:close()
+		local null = nixio.open("/dev/null", "w")
+		if null then
+			nixio.dup(null, nixio.stderr)
+		end
+		nixio.exec(DUMP, "-i", port, unpack(DUMP_ARGS))
+		os.exit(127)
+	end
+	w:close()
+	if not pid then
+		r:close()
+		return
+	end
+	r:setblocking(false)
+	local parse, finish = parser()
+	caps[port] = {
+		pid = pid, fd = r, buf = "", parse = parse, finish = finish, started = now,
+	}
+	pollset = nil
+	write_pids()
+end
+
+-- Ends a port's capture. After one that ended by itself, the next start
+-- waits.
+local function stop(port, now, ended)
+	local c = caps[port]
+	caps[port] = nil
+	if not ended then
+		nixio.kill(c.pid, 15)
+	end
+	c.fd:close()
+	c.finish(now)
+	if ended then
+		local delay = SCAN
+		if now - c.started < LIVED then
+			delay = math.min(((retry[port] or {}).delay or SCAN) * 2, RETRY_MAX)
+		end
+		retry[port] = { at = now + delay, delay = delay }
+	end
+	pollset = nil
+	write_pids()
+end
+
+-- A port that left its bridge loses its capture; one that goes down or
+-- goes away ends it by itself (ENETDOWN). A port without one gets it.
+local function scan(now)
+	local ports = bridge_ports(caps)
+	for port in pairs(caps) do
+		if not ports[port] then
+			stop(port, now)
+		end
+	end
+	for port in pairs(ports) do
+		if not caps[port] and now >= ((retry[port] or {}).at or 0) then
+			start(port, now)
+		end
+	end
+	for port in pairs(retry) do
+		if not ports[port] then
+			retry[port] = nil
+		end
+	end
+	while (nixio.waitpid(-1, "nohang") or 0) > 0 do
+	end
+end
+
+local function read(port, now)
+	local c = caps[port]
+	local data = c.fd:read(4096)
+	if data == nil then
+		return
+	end
+	if data == "" then
+		stop(port, now, true)
+		return
+	end
+	local buf = c.buf .. data
+	for line in buf:gmatch("([^\n]*)\n") do
+		c.parse(line, now)
+	end
+	c.buf = buf:match("[^\n]*$")
+end
+
+kill_stale()
+local IN = nixio.poll_flags("in")
+local next_scan = 0
+while true do
+	local now = uptime()
+	if now >= next_scan then
+		scan(now)
+		next_scan = now + SCAN
+	end
+	if not pollset then
+		pollset, pollports = {}, {}
+		for port, c in pairs(caps) do
+			pollset[#pollset + 1] = { fd = c.fd, events = IN }
+			pollports[#pollports + 1] = port
+		end
+	end
+	if #pollset == 0 then
+		nixio.nanosleep(SCAN)
+	else
+		local set, ports = pollset, pollports
+		for _, p in ipairs(set) do
+			p.revents = nil
+		end
+		local n = nixio.poll(set, SCAN * 1000)
+		if n and n > 0 then
+			now = uptime()
+			for k, p in ipairs(set) do
+				if p.revents and p.revents ~= 0 and caps[ports[k]] then
+					read(ports[k], now)
+				end
+			end
+		end
+	end
+end

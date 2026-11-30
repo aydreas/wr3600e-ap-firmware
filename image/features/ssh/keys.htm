@@ -1,0 +1,211 @@
+<%-
+	local text = self:cfgvalue(section) or ""
+	local toggle = "cbid." .. self.config .. "." .. section .. ".enabled"
+-%>
+<% if self.errtext then %>
+<div class="alert alert-danger"><ul class="fa-ul"><li><i class="fa fa-exclamation-triangle fa-lg fa-li" aria-hidden="true"></i><%=pcdata(self.errtext)%></li></ul></div>
+<% end %>
+<textarea class="hidden" id="<%=cbid%>" name="<%=cbid%>"><%=pcdata(text)%></textarea>
+<div class="table-responsive">
+<table class="table" id="sshkeys-table">
+	<thead>
+	<tr><th><%:Name%></th><th class="hidden-xs"><%:Type%></th><th><%:Key%></th><th class="text-center"><%:Modify%></th></tr>
+	</thead>
+	<tbody></tbody>
+</table>
+</div>
+<div class="alert alert-danger hidden" id="sshkeys-listerr"></div>
+<div class="hidden" id="sshkeys-editor">
+	<div class="form-group">
+		<label class="col-sm-4 control-label" for="sshkeys-pub"><%:Public key%></label>
+		<div class="col-sm-8">
+			<textarea class="form-control" id="sshkeys-pub" rows="4" style="resize:none;word-break:break-all" placeholder="ssh-ed25519 AAAA..."></textarea>
+		</div>
+	</div>
+	<div class="form-group">
+		<label class="col-sm-4 control-label" for="sshkeys-name"><%:Name%></label>
+		<div class="col-sm-8">
+			<input class="form-control" type="text" id="sshkeys-name" maxlength="64" placeholder="<%:Optional%>" />
+		</div>
+	</div>
+	<div class="form-group">
+		<div class="col-sm-offset-4 col-sm-8">
+			<button class="btn btn-primary" type="button" id="sshkeys-ok"><%:Add%></button>
+			<button class="btn btn-default" type="button" id="sshkeys-cancel"><%:Cancel%></button>
+		</div>
+	</div>
+</div>
+<div class="form-group" id="sshkeys-addrow">
+	<div class="col-xs-12">
+		<button class="btn btn-success" type="button" id="sshkeys-add"><i class="fa fa-plus-circle fa-lg"></i> <%:Add%></button>
+	</div>
+</div>
+<script type="text/javascript">//<![CDATA[
+$(function() {
+	var T = {
+		none: "<%:No keys yet.%>",
+		add: "<%:Add%>",
+		update: "<%:Update%>",
+		edit: "<%:Edit%>",
+		del: "<%:Delete%>",
+		unnamed: "<%:Unnamed key%>",
+		invalid: "<%:This is not a valid SSH public key. Paste the whole line from the .pub file.%>",
+		dup: "<%:This key is already in the list.%>",
+		last: "<%:Keep at least one key while SSH is on.%>",
+		sk: "<%:security key%>"
+	};
+	var store = document.getElementById("<%=cbid%>");
+	var toggle = document.getElementById("<%=toggle%>");
+	var $body = $("#sshkeys-table tbody");
+	var $editor = $("#sshkeys-editor");
+	var $pub = $("#sshkeys-pub");
+	var $name = $("#sshkeys-name");
+	var $listerr = $("#sshkeys-listerr");
+	var editing = -1;
+
+	// Every file line is kept verbatim; only key lines become rows.
+	var lines = store.value.replace(/\r\n?/g, "\n").replace(/\n+$/, "").split("\n");
+	if (lines.length == 1 && lines[0] === "")
+		lines = [];
+
+	function parse(line) {
+		var m = /^(\S+)\s+(\S+)(?:\s+(.*))?$/.exec(line);
+		if (!m || !/^(ssh-|ecdsa-|sk-)/.test(m[1]))
+			return null;
+		var core = m[2].replace(/=+$/, "");
+		if (core.length < 8 || /[^A-Za-z0-9+\/]/.test(core))
+			return null;
+		return { kind: m[1], blob: m[2], name: (m[3] || "").trim() };
+	}
+
+	function isKey(line) {
+		return !/^\s*(#|$)/.test(line);
+	}
+
+	function typeName(kind) {
+		var sk = /^sk-/.test(kind) ? " (" + T.sk + ")" : "";
+		if (/ed25519/.test(kind)) return "Ed25519" + sk;
+		if (/ecdsa/.test(kind)) return "ECDSA" + sk;
+		if (kind == "ssh-rsa") return "RSA";
+		if (kind == "ssh-dss") return "DSA";
+		return kind;
+	}
+
+	function keyCount() {
+		return lines.filter(isKey).length;
+	}
+
+	function showError($where, msg) {
+		$where.text(msg).toggleClass("hidden", !msg);
+	}
+
+	function save() {
+		store.value = lines.length ? lines.join("\n") + "\n" : "";
+	}
+
+	function button(icon, title, handler) {
+		return $('<button class="btn btn-link" type="button"></button>')
+			.attr("title", title)
+			.append($("<i></i>").addClass("fa fa-lg " + icon))
+			.on("click", handler);
+	}
+
+	function render() {
+		$body.empty();
+		lines.forEach(function(line, i) {
+			if (!isKey(line))
+				return;
+			var k = parse(line) || { kind: "", blob: line, name: "" };
+			var tail = k.blob.replace(/=+$/, "").slice(-10);
+			$("<tr></tr>")
+				.append($("<td></td>").text(k.name || T.unnamed)
+					.toggleClass("text-muted", !k.name)
+					.css("word-break", "break-all"))
+				.append($('<td class="hidden-xs"></td>').text(typeName(k.kind)))
+				.append($('<td style="white-space:nowrap"></td>').text("\u2026" + tail))
+				.append($('<td class="text-center" nowrap="nowrap"></td>')
+					.append(button("fa-edit", T.edit, function() { open(i); }))
+					.append(button("fa-trash-o", T.del, function() { remove(i); })))
+				.appendTo($body);
+		});
+		if (!keyCount())
+			$body.append($('<tr><td colspan="4"><em></em></td></tr>').find("em").text(T.none).end());
+	}
+
+	function open(i) {
+		editing = i;
+		var k = i >= 0 ? parse(lines[i]) : null;
+		$pub.val(k ? k.kind + " " + k.blob : (i >= 0 ? lines[i] : ""));
+		$name.val(k ? k.name : "");
+		$("#sshkeys-ok").text(i >= 0 ? T.update : T.add);
+		$pub.closest(".form-group").removeClass("has-error").find("em").remove();
+		showError($listerr, "");
+		$editor.removeClass("hidden");
+		$("#sshkeys-addrow").addClass("hidden");
+		$pub.focus();
+	}
+
+	function close() {
+		editing = -1;
+		$editor.addClass("hidden");
+		$("#sshkeys-addrow").removeClass("hidden");
+	}
+
+	function remove(i) {
+		showError($listerr, "");
+		if (keyCount() <= 1 && toggle && toggle.value == "1") {
+			showError($listerr, T.last);
+			return;
+		}
+		lines.splice(i, 1);
+		close();
+		save();
+		render();
+	}
+
+	function fieldError(msg) {
+		var $group = $pub.closest(".form-group");
+		$group.find("em").remove();
+		$group.toggleClass("has-error", !!msg);
+		if (msg)
+			$('<em class="help-block"></em>').text(msg).insertAfter($pub);
+	}
+
+	// The status next to the switch describes the saved state only.
+	var initial = toggle ? toggle.value : "";
+	$(toggle).nextAll("i.fa").first().on("click", function() {
+		$("#sshkeys-status").toggleClass("hidden", toggle.value != initial);
+		showError($listerr, "");
+	});
+
+	$("#sshkeys-add").on("click", function() { open(-1); });
+	$("#sshkeys-cancel").on("click", close);
+	$("#sshkeys-ok").on("click", function() {
+		var k = parse($pub.val().replace(/\s+/g, " ").trim());
+		if (!k) {
+			fieldError(T.invalid);
+			return;
+		}
+		var dup = lines.some(function(line, i) {
+			var o = i != editing && parse(line);
+			return o && o.blob == k.blob;
+		});
+		if (dup) {
+			fieldError(T.dup);
+			return;
+		}
+		var name = $name.val().replace(/[\x00-\x1f\x7f]+/g, " ").trim() || k.name;
+		var line = k.kind + " " + k.blob + (name ? " " + name : "");
+		if (editing >= 0)
+			lines[editing] = line;
+		else
+			lines.push(line);
+		fieldError("");
+		close();
+		save();
+		render();
+	});
+
+	render();
+});
+//]]></script>

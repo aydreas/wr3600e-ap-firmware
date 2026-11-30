@@ -1,0 +1,7 @@
+<%- local on = self:cfgvalue(section) == "1" -%>
+<%+cbi/valueheader%>
+	<input type="hidden" value="1"<%=attr("name", "cbi.cbe." .. self.config .. "." .. section .. "." .. self.option)%> />
+	<input type="hidden"<%=attr("id", cbid) .. attr("name", cbid) .. attr("value", on and "1" or "0")%> />
+	<i class="fa <%= on and 'fa-toggle-on' or 'fa-toggle-off' %> fa-2x text-primary" style="vertical-align:middle;cursor:pointer" onclick="cbi_switch_toggle(this, false)"></i>
+	<span class="text-muted" id="sshkeys-status" style="margin-left:10px;vertical-align:middle"><%=pcdata(self:status())%></span>
+<%+cbi/valuefooter%>

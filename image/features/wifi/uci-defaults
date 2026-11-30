@@ -1,0 +1,49 @@
+#!/bin/sh
+
+# WPS is removed: the global toggle stays disabled for the primary SSIDs and
+# the guest VAPs keep the vendor disabled mode.
+if [ -n "$(uci -q get wireless.wlan00)" ]; then
+	changed=0
+	if [ "$(uci -q get wireless.wlan00.wps_disabled)" != "1" ]; then
+		uci set wireless.wlan00.wps_disabled='1'
+		changed=1
+	fi
+	if uci -q get wireless.wlan10.wps_disabled >/dev/null 2>&1; then
+		uci delete wireless.wlan10.wps_disabled
+		changed=1
+	fi
+	# The MLO tab: only one MLD slot is wired and it was never tested here.
+	if [ -n "$(uci -q get wireless.mld0)" ] &&
+		[ "$(uci -q get wireless.mld0.ui_hidden)" != "1" ]; then
+		uci set wireless.mld0.ui_hidden='1'
+		changed=1
+	fi
+	if [ "$changed" = 1 ]; then
+		uci commit wireless
+	fi
+fi
+
+# A Wi-Fi save applies through ap-wifi-apply, which checks the config
+# before the vendor restart. ucitrack is kept with the settings, so the
+# image's copy alone would not take effect.
+if [ "$(uci -q get 'ucitrack.@wireless[0].exec')" != /usr/sbin/ap-wifi-apply ]; then
+	uci -q set 'ucitrack.@wireless[0].exec=/usr/sbin/ap-wifi-apply' &&
+		uci commit ucitrack
+fi
+
+# The Wi-Fi NVRAM in /data outlives a settings reset, and bcm_uci2nv
+# writes an SSID's client limit only when the SSID has one, so a limit
+# from before the reset would stay. An SSID without one gets none. awk, not
+# sed: the vendor 'preset defaults' runs these files with sed as a no-op.
+unset_keys=
+for s in $(uci -q show wireless | awk -F'[.=]' '/^wireless\.[^.=]*=wifi-iface$/ { print $2 }'); do
+	ifn=$(uci -q get "wireless.$s.ifname")
+	case "$ifn" in wl[01]|wl[01].[1-7]) ;; *) continue ;; esac
+	[ -n "$(uci -q get "wireless.$s.maxsta")" ] && continue
+	[ -n "$(nvram get "${ifn}_bss_maxassoc" 2>/dev/null)" ] || continue
+	nvram unset "${ifn}_bss_maxassoc"
+	unset_keys=1
+done
+[ -n "$unset_keys" ] && nvram commit
+
+exit 0

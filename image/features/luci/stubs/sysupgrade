@@ -1,0 +1,40 @@
+#!/bin/sh
+# Firmware update is disabled on this image. The configuration backup and
+# restore that the vendor Backup / Restore page and preset run pass through
+# to the vendor sysupgrade, in exactly these forms:
+#
+#   sysupgrade -b|--create-backup <file>   (- for stdout)
+#   sysupgrade -r|--restore-backup <file>
+#
+# A restored archive also carries image files (rc.local, inittab, ...).
+# After a restore onto the flash overlay the build record there names no
+# build, so the next boot keeps only the settings, as after a firmware
+# update.
+#
+# AP_SYSUPGRADE_VENDOR, AP_SYSUPGRADE_MOUNTS and AP_SYSUPGRADE_OVERLAY move
+# the paths for the host check.
+
+VENDOR=${AP_SYSUPGRADE_VENDOR:-/usr/libexec/sysupgrade.vendor}
+MOUNTS=${AP_SYSUPGRADE_MOUNTS:-/proc/mounts}
+OVERLAY=${AP_SYSUPGRADE_OVERLAY:-/overlay}
+
+if [ "$#" -eq 2 ] && [ -n "$2" ]; then
+	case "$1" in
+		-b|--create-backup)
+			exec "$VENDOR" "$1" "$2"
+			;;
+		-r|--restore-backup)
+			"$VENDOR" "$1" "$2" || exit
+			if awk -v m="$OVERLAY" '$2 == m && $3 == "ubifs" { f = 1 } END { exit !f }' \
+				"$MOUNTS"; then
+				echo restored >"$OVERLAY/.ap_build.tmp" &&
+					mv "$OVERLAY/.ap_build.tmp" "$OVERLAY/.ap_build"
+			fi
+			exit 0
+			;;
+	esac
+fi
+
+logger -t luci "Refused: sysupgrade $*"
+echo "sysupgrade: firmware update is disabled on this image" >&2
+exit 1

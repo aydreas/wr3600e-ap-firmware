@@ -1,0 +1,143 @@
+#!/bin/sh
+# Fallback address for DHCP mode. network.fallback (written by ap-netgen)
+# is a static alias with 192.168.10.254 on the management bridge and
+# auto 0, so netifd never raises it on its own. "run" polls the DHCP
+# interface named in network.fallback.ap_watch: once it has had no IPv4
+# lease for GRACE seconds the alias goes up, and as soon as a lease is back
+# it goes down again. Only netifd's interface up/down calls are used; the
+# lease interface and the bridge are never touched. The iface hotplug calls
+# "check" on every ifup so a new lease drops the alias at once.
+#
+# A round reads both states from one netifd dump; the network config is
+# read again only when it is not older than the last read.
+#
+# A test can pretend the lease is missing without touching it: a file
+# $SIMULATE holding an uptime in seconds counts as "no lease" until that
+# uptime and is removed afterwards. The AP_FALLBACK_* variables let the
+# host check run the loop against stand-ins.
+
+set -u
+set -f
+
+GRACE=${AP_FALLBACK_GRACE:-60}
+INTERVAL=${AP_FALLBACK_INTERVAL:-5}
+SIMULATE=${AP_FALLBACK_SIMULATE:-/tmp/ap-fallback.nolease}
+UBUS=${AP_FALLBACK_UBUS:-ubus}
+UCI=${AP_FALLBACK_UCI:-uci}
+UPTIME=${AP_FALLBACK_UPTIME:-/proc/uptime}
+NETCFG=${AP_FALLBACK_NETWORK:-/etc/config/network}
+STAMP=${AP_FALLBACK_STAMP:-/var/run/ap-fallback.read}
+. "${AP_NET_LIB:-/lib/functions/ap-net.sh}"
+
+log() {
+	ap_log ap-fallback "$*"
+}
+
+now() {
+	read -r NOW _ <"$UPTIME"
+	NOW=${NOW%%.*}
+}
+
+# W: the watched interface, empty when no fallback is configured. With a
+# STAMP, a config older than the previous read is not read again.
+W=
+READ=0
+watched() {
+	if [ -n "$STAMP" ]; then
+		[ "$READ" = 1 ] && [ "$NETCFG" -ot "$STAMP" ] && return 0
+		touch "$STAMP" 2>/dev/null
+	fi
+	READ=1
+	W=
+	wd_on=0
+	for wd_l in $("$UCI" -q show network.fallback 2>/dev/null); do
+		case "$wd_l" in
+			network.fallback=interface) wd_on=1 ;;
+			"network.fallback.disabled='1'") wd_on=2 ;;
+			network.fallback.ap_watch=*)
+				W=${wd_l#*=}
+				W=${W#\'}
+				W=${W%\'}
+				;;
+		esac
+	done
+	[ "$wd_on" = 1 ] || W=
+}
+
+simulating() {
+	[ -s "$SIMULATE" ] || return 1
+	read -r until_t <"$SIMULATE"
+	case "$until_t" in
+		''|*[!0-9]*) rm -f "$SIMULATE"; return 1 ;;
+	esac
+	now
+	[ "$NOW" -lt "$until_t" ] && return 0
+	rm -f "$SIMULATE"
+	log "lease simulation ended"
+	return 1
+}
+
+# LEASE (1 with an IPv4 lease on W) and FB_UP (1 while the alias is up).
+states() {
+	L_UP= L_ADDR= F_UP=
+	eval "$("$UBUS" call network.interface dump 2>/dev/null | jsonfilter \
+		-e "L_UP=@.interface[@.interface='$W'].up" \
+		-e "L_ADDR=@.interface[@.interface='$W']['ipv4-address'][0].address" \
+		-e "F_UP=@.interface[@.interface='fallback'].up" 2>/dev/null)"
+	LEASE=0
+	simulating || { [ "$L_UP" = 1 ] && [ -n "$L_ADDR" ] && LEASE=1; }
+	FB_UP=${F_UP:-0}
+}
+
+raise() {
+	[ "$FB_UP" = 1 ] && return 0
+	"$UBUS" call network.interface.fallback up >/dev/null 2>&1 &&
+		log "no lease on $W for ${GRACE}s: 192.168.10.254 is up"
+}
+
+drop() {
+	[ "$FB_UP" = 1 ] || return 0
+	"$UBUS" call network.interface.fallback down >/dev/null 2>&1 &&
+		log "$1: 192.168.10.254 is down"
+}
+
+# One round; "missing" holds the uptime since which the lease is missing.
+round() {
+	watched
+	states
+	if [ -z "$W" ]; then
+		missing=
+		drop "fallback not configured"
+	elif [ "$LEASE" = 1 ]; then
+		missing=
+		drop "lease on $W"
+	elif [ "$1" = run ]; then
+		now
+		[ -n "$missing" ] || missing=$NOW
+		[ $((NOW - missing)) -ge "$GRACE" ] && raise
+	fi
+}
+
+cmd_run() {
+	missing=
+	while :; do
+		round run
+		if [ -n "${AP_FALLBACK_TICKS:-}" ]; then
+			AP_FALLBACK_TICKS=$((AP_FALLBACK_TICKS - 1))
+			[ "$AP_FALLBACK_TICKS" -gt 0 ] || return 0
+		fi
+		sleep "$INTERVAL"
+	done
+}
+
+case "${1:-}" in
+	run) cmd_run ;;
+	check)
+		STAMP=
+		round check
+		;;
+	*)
+		echo "usage: ap-fallback run|check" >&2
+		exit 2
+		;;
+esac

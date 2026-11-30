@@ -1,0 +1,24 @@
+# Put your custom commands here that should be executed once
+# the system init finished. By default this file does nothing.
+
+/lib/network/post_init.sh
+
+# No DHCP server runs on the AP: the upstream router serves the bridged
+# LAN and SSIDs.
+for p in dnsmasq odhcpd udhcpd; do
+	pid=$(pidof "$p" 2>/dev/null) && kill $pid 2>/dev/null
+done
+
+# The AP userland loses the external switch's LAN/WAN marking and the
+# softswitch state, and leaves the vendor bridge hook on. IPv6 crosses
+# without these; the home router's IPv4 DHCP does not.
+for p in eth0 eth1 eth2; do
+	ethswctl -c wan -i "$p" -o disable 2>/dev/null
+done
+ethswctl -c wan -i eth3 -o enable 2>/dev/null
+for p in eth0 eth1 eth2; do
+	ethswctl -c softswitch -i "$p" -o enable 2>/dev/null
+done
+echo 0 > /proc/sys/net/bridge/bridge-nf-call-custom
+
+exit 0

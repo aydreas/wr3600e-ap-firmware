@@ -1,0 +1,36 @@
+#!/usr/bin/lua
+-- Prints the local device list as tab-separated lines; --uplink prints the
+-- ports treated as the uplink instead.
+
+package.path = "/usr/lib/lua/?.lua;" .. package.path
+
+local dl = require "local_devlist"
+
+local function val(v)
+	if v == nil or v == "" then
+		return "-"
+	end
+	return tostring(v)
+end
+
+if arg[1] == "--uplink" then
+	local ports = {}
+	for base in pairs(dl.uplinks()) do
+		ports[#ports + 1] = base .. "\t" .. val(dl.port_label(base))
+	end
+	table.sort(ports)
+	for _, line in ipairs(ports) do
+		print(line)
+	end
+	return
+end
+
+print("kind\tmac\tiface\tssid\tip\thostname\tsignal_dbm\ttxrate\trxrate\ttxpackets\trxpackets\tonline\tport\tband")
+for _, d in ipairs(dl.devices()) do
+	print(table.concat({
+		val(d.kind), val(d.mac), val(d.iface), val(d.ssid), val(d.ip),
+		val(d.hostname), val(d.signal), val(d.txrate), val(d.rxrate),
+		val(d.txpackets), val(d.rxpackets), val(d.online), val(d.port),
+		val(d.band)
+	}, "\t"))
+end

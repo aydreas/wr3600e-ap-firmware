@@ -1,0 +1,12 @@
+#!/bin/sh
+# The Wi-Fi Schedule's cron jobs, once per boot when the clock is first set:
+# the crontab is rebuilt at boot, and the vendor script does nothing before
+# 99-setclock marks the clock as set.
+
+case "$ACTION" in
+	stratum|setclock) ;;
+	*) exit 0 ;;
+esac
+[ -f /tmp/.timeclock ] && [ ! -e /var/run/wifi_schedule.cron ] || exit 0
+: >/var/run/wifi_schedule.cron
+/usr/bin/wifi_schedule.sh cron

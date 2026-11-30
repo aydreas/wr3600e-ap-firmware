@@ -1,0 +1,27 @@
+Cudy WR3600E as an AP3600 access point
+
+The project's own files are licensed under the GNU General Public License,
+version 2 only (GPL-2.0-only); the full text is in LICENSE.
+
+Files derived from vendor or OpenWrt sources keep their upstream licenses:
+
+- OpenWrt base-files scripts, GPL-2.0:
+    image/features/base/80_mount_root   the OpenWrt preinit mount_root hook
+    image/features/base/rc.local        the OpenWrt /etc/rc.local
+- LuCI templates, Apache-2.0 (text in LICENSES/Apache-2.0):
+    image/features/ssh/toggle.htm       adapted from LuCI's cbi/fvalue.htm
+- The install.py patch scripts under image/features/ quote short lines of
+  the vendor files they patch (OpenWrt, Broadcom, LuCI and Cudy scripts,
+  views and pages) as anchors and replacements; those lines keep the
+  license of the file they come from.
+
+The Lua wrappers that load a vendor module and change its result
+(luci/gui.lua, luci/administration.lua, wifi/ssid-dialog.lua,
+devices/mcore.lua) and the pages and scripts that replace vendor ones are
+the project's own code; they reuse vendor UI strings, route names and
+page markup classes so that the vendor theme and translations apply.
+
+The repository contains no vendor firmware images or binaries.
+tools/fetch-firmware.sh downloads the vendor firmware (and, with --gpl,
+the vendor GPL source tree) into the gitignored vendor/ and unpacks it
+there for the build to read; the built images are gitignored too.

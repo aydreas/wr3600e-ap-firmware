@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+# Generates the wired network config and each SSID's network before netifd
+# starts. Only UCI is written here; the running network is not touched.
+
+START=17
+
+start() {
+	# The wired-network revert state older builds keep with the settings;
+	# their boot would act on it.
+	rm -rf /etc/ap-net-apply
+	/usr/sbin/ap-netgen generate >/dev/null 2>&1 ||
+		logger -t ap-netgen \
+			"boot-time generation failed; the network config is unchanged" \
+			2>/dev/null
+}

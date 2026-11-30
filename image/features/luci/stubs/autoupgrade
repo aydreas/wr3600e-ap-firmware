@@ -1,0 +1,5 @@
+#!/bin/sh
+# Online firmware update is disabled on this image.
+logger -t luci "Refused: autoupgrade $*"
+echo "autoupgrade: disabled on this image" >&2
+exit 1

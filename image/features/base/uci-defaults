@@ -1,0 +1,89 @@
+#!/bin/sh
+
+LAN_PORTS="eth2 eth1 eth0"
+BRIDGE_PORTS="eth2 eth1 eth0 eth3"
+
+# Pure AP: one bridge carries all four Ethernet ports and the main SSIDs.
+# A non-wan @lan alias runs the DHCP client, so the home router's lease
+# arrives on br-lan without triggering the vendor's wan/AP-mode handling.
+# ap-netgen keeps the static lan address only in Static mode and adds the
+# 192.168.10.254 fallback alias in DHCP mode. The vendor 99_oem and
+# 99_fixwan have already set the vendor address, time zone and the factory
+# base MAC. The vendor's disabled wisp interface stays (netifd never starts
+# it): the Wi-Fi page offers channel and width only while
+# network.wisp.disabled is 1, and bcm_uci2nv.sh otherwise treats the station
+# interfaces as a WDS link.
+uci -q batch <<EOF
+set system.board.type='ap'
+set system.board.workmode='ap'
+set system.board.ports='4'
+set system.board.lanwandetect='0'
+set system.board.is_multi_ssid='1'
+set system.board.ethernetPortLabel='LAN1,LAN2,LAN3,WAN'
+delete system.board.wan_phy
+delete system.board.lan_phy
+set system.@system[0].hostname='WR3600E'
+set system.@system[0].default='0'
+set luci.main.wizard='0'
+set network.lan.type='bridge'
+set network.lan.mode='lan'
+set network.lan.ifname='$BRIDGE_PORTS'
+set network.lan.def_ifname='$LAN_PORTS'
+set network.lan.proto='static'
+set network.lan.netmask='255.255.255.0'
+set network.lan.ipv6='1'
+delete network.wan
+delete network.wan6
+delete network.wan2
+delete network.wisp
+set network.wisp=interface
+set network.wisp.disabled='1'
+set network.wisp.auto='0'
+set network.wisp.proto='none'
+delete network.lan_dhcp
+set network.lan_dhcp=interface
+set network.lan_dhcp.ifname='@lan'
+set network.lan_dhcp.proto='dhcp'
+set network.lan_dhcp.hostname='WR3600E'
+set network.lan_dhcp.metric='60'
+set network.lan_dhcp.defaultroute='1'
+set dhcp.lan.ignore='1'
+set dhcp.lan.force='0'
+set dhcp.lan.dhcpv6='disabled'
+set dhcp.lan.ra='disabled'
+set dhcp.lan_dhcp.ignore='1'
+set dhcp.wan.ignore='1'
+EOF
+
+# The SSIDs, the key and the radios keep the vendor first-boot values. Only
+# the hidden mesh backhaul VAPs (wl1.3/wl0.3) start off: this AP runs no
+# mesh, and taking a mesh BSS down later hangs the Wi-Fi stack.
+for s in wlan03 wlan13; do
+	uci -q get "wireless.$s" >/dev/null && uci set "wireless.$s.disabled=1"
+done
+
+# Every DHCP section, not just lan/wan: a section that keeps a DHCP range
+# could start a server if anything ever starts dnsmasq. awk, not sed: the
+# vendor 'preset defaults' runs these files with sed and mv as no-ops.
+for s in $(uci -q show dhcp | awk -F. '/^dhcp\.[^.]*\.interface=/ { print $2 }'); do
+	uci set "dhcp.$s.ignore=1"
+	uci set "dhcp.$s.force=0"
+done
+
+uci commit
+
+# The Cudy cloud agent is a non-goal; its panels have no data source here.
+if uci -q get cmagent.mqtt >/dev/null; then
+	uci set cmagent.mqtt.disabled='1'
+	uci commit cmagent
+fi
+
+# br-lan keeps all four native ports and the main SSIDs. The stock wifi
+# manager appends every VAP to lan_ifnames; the UCI network decides the
+# bridge.
+nvram set lan_ifname="br-lan"
+nvram set lan_ifnames="eth2 eth1 eth0 eth3 wl0 wl1"
+nvram set br-lan_ifnames="eth2 eth1 eth0 eth3 wl0 wl1"
+nvram commit
+
+exit 0

@@ -1,0 +1,4 @@
+#!/bin/sh
+# WPS is removed on this image; the button only records the event.
+echo "$(date '+%F %X') button=${BUTTON:-wps} action=${ACTION:-none} seen=${SEEN:-0}" >> /var/run/wps.btn
+exit 0
